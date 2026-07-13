@@ -213,6 +213,9 @@ export interface SettingsDTO {
     stall_timeout_ms: number;
     tmux: boolean;
     max_budget_usd: number | null;
+    /** Global Claude account dir (CLAUDE_CONFIG_DIR) for agent runs, e.g. `~/.claude-personal`;
+     *  null = the default `~/.claude`. A project's `config_dir` overrides it. */
+    config_dir: string | null;
   };
   polling: { interval_ms: number };
   workspace: { branch_prefix: string; mode: string; merge_on_accept: boolean };
@@ -232,6 +235,8 @@ export interface SettingsAgentPatch {
   stall_timeout_ms?: number;
   tmux?: boolean;
   max_budget_usd?: number | null;
+  /** Global CLAUDE_CONFIG_DIR; null clears it (back to the default `~/.claude`). */
+  config_dir?: string | null;
 }
 
 export interface SettingsPatch {
@@ -708,6 +713,7 @@ export function buildDashboardSource(
           stall_timeout_ms: c.agent.stall_timeout_ms,
           tmux: c.agent.tmux,
           max_budget_usd: c.agent.max_budget_usd ?? null,
+          config_dir: c.agent.config_dir ?? null,
         },
         polling: { interval_ms: c.polling.interval_ms },
         workspace: {

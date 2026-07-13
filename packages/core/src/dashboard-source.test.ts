@@ -40,6 +40,7 @@ describe('buildDashboardSource (project/settings surface)', () => {
     const s = build().getSettings();
     expect(s.agent.max_concurrent_agents).toBe(7);
     expect(s.agent.max_turns).toBe(12);
+    expect(s.agent.config_dir).toBeNull(); // unset → default account (~/.claude)
     expect(s.workspace.branch_prefix).toBe('symphony/');
   });
 

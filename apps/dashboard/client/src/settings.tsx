@@ -49,6 +49,7 @@ export function SettingsModal(props: { onClose: () => void; onSaved: () => void 
           stall_timeout_ms: form.agent.stall_timeout_ms,
           tmux: form.agent.tmux,
           max_budget_usd: form.agent.max_budget_usd,
+          config_dir: form.agent.config_dir?.trim() ? form.agent.config_dir.trim() : null,
         },
         polling: { interval_ms: form.polling.interval_ms },
         workspace: {
@@ -119,6 +120,20 @@ export function SettingsModal(props: { onClose: () => void; onSaved: () => void 
                   onInput={(e) => setAgent('model', (e.target as HTMLInputElement).value)}
                 />
               </label>
+              <label class="field">
+                <span>Claude account config dir (optional)</span>
+                <input
+                  data-test="set-config-dir"
+                  placeholder="~/.claude (default)"
+                  value={form.agent.config_dir ?? ''}
+                  onInput={(e) => setAgent('config_dir', (e.target as HTMLInputElement).value)}
+                />
+              </label>
+              <span class="muted" style="font-size:11px">
+                CLAUDE_CONFIG_DIR for every agent run — selects which local Claude
+                login/subscription is used (e.g. ~/.claude-personal). A project&apos;s own account
+                (set in the project switcher) overrides this.
+              </span>
               <label class="field">
                 <span>Permission mode</span>
                 <select

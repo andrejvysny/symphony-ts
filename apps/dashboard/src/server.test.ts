@@ -135,6 +135,7 @@ function fakeSource(): DashboardSource {
         stall_timeout_ms: 900_000,
         tmux: false,
         max_budget_usd: null,
+        config_dir: null,
       },
       polling: { interval_ms: 5000 },
       workspace: { branch_prefix: 'symphony/', mode: 'single_dir', merge_on_accept: true },

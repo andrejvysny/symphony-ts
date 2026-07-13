@@ -357,6 +357,8 @@ export interface SettingsDTO {
     stall_timeout_ms: number;
     tmux: boolean;
     max_budget_usd: number | null;
+    /** Global Claude account dir (CLAUDE_CONFIG_DIR); null = default ~/.claude. */
+    config_dir: string | null;
   };
   polling: { interval_ms: number };
   workspace: { branch_prefix: string; mode: string; merge_on_accept: boolean };
