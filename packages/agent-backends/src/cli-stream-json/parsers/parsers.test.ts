@@ -43,6 +43,28 @@ describe('parseClaudeStreamJson', () => {
     expect(r.some((e) => e.type === 'turn_failed')).toBe(true);
   });
 
+  it('maps an AskUserQuestion tool_use to input_required with the question text', () => {
+    const evs = parseClaudeStreamJson(
+      {
+        type: 'assistant',
+        message: {
+          content: [
+            {
+              type: 'tool_use',
+              id: 't1',
+              name: 'AskUserQuestion',
+              input: { questions: [{ question: 'Staging or prod?' }] },
+            },
+          ],
+        },
+      },
+      {},
+    );
+    expect(evs.map((e) => e.type)).toEqual(['tool_use', 'input_required']);
+    const req = evs[1];
+    expect(req && 'reason' in req && req.reason).toContain('Staging or prod?');
+  });
+
   it('emits text from partial stream_event deltas and de-dupes the assistant wrapper (O4)', () => {
     const ctx: ParseCtx = {};
     const delta = parseClaudeStreamJson(

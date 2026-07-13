@@ -55,6 +55,8 @@ export function resultFromEvents(
   let input = 0;
   let output = 0;
   let total = 0;
+  let cacheRead: number | undefined;
+  let cacheCreation: number | undefined;
   let costUsd: number | undefined;
 
   for (const ev of events) {
@@ -62,6 +64,8 @@ export function resultFromEvents(
       if (ev.inputTokens !== undefined) input = ev.inputTokens;
       if (ev.outputTokens !== undefined) output = ev.outputTokens;
       if (ev.totalTokens !== undefined) total = ev.totalTokens;
+      if (ev.cacheReadTokens !== undefined) cacheRead = ev.cacheReadTokens;
+      if (ev.cacheCreationTokens !== undefined) cacheCreation = ev.cacheCreationTokens;
       if (ev.costUsd !== undefined) costUsd = ev.costUsd;
     } else if (ev.type === 'input_required') {
       status = 'blocked';
@@ -103,6 +107,8 @@ export function resultFromEvents(
     inputTokens: input,
     outputTokens: output,
     totalTokens: total,
+    ...(cacheRead !== undefined ? { cacheReadTokens: cacheRead } : {}),
+    ...(cacheCreation !== undefined ? { cacheCreationTokens: cacheCreation } : {}),
     ...(costUsd !== undefined ? { costUsd } : {}),
     ...(sessionId !== undefined ? { sessionId } : {}),
     ...(error !== undefined ? { error } : {}),

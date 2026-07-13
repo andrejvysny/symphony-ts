@@ -64,7 +64,7 @@ import {
   type PlanRunEntry,
   type RunningEntry,
 } from './state.js';
-import { integrateUsage } from './token-accounting.js';
+import { integrateUsage, resetTurnBaseline } from './token-accounting.js';
 import { runWorker, type WorkerOutcome } from './worker.js';
 
 export interface OrchestratorDeps {
@@ -87,6 +87,9 @@ export interface OrchestratorDeps {
 }
 
 type StopIntent = 'terminal' | 'nonactive' | 'stall' | 'manual';
+
+/** Stall allowance multiplier for the pre-first-event setup phase (worktree clone / before_run). */
+const SETUP_STALL_MULTIPLIER = 3;
 
 export class Orchestrator {
   private readonly state: OrchestratorState = createState();
@@ -138,7 +141,12 @@ export class Orchestrator {
     this.mcpConfigFactory = deps.mcpConfigFactory;
     this.workspaceManagerFactory = deps.workspaceManagerFactory;
     this.now = deps.now ?? (() => Date.now());
-    this.promptBuilder = deps.promptBuilder ?? new PromptBuilder('');
+    this.promptBuilder =
+      deps.promptBuilder ??
+      new PromptBuilder('', {
+        review: deps.config.tracker.review_state,
+        inProgress: deps.config.tracker.in_progress_state,
+      });
     this.mcpConfig = deps.mcpConfig;
   }
 
@@ -1569,6 +1577,8 @@ export class Orchestrator {
         inputTokens: 0,
         outputTokens: 0,
         totalTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
         costUsd: 0,
         secondsRunning: 0,
       };
@@ -1664,6 +1674,8 @@ export class Orchestrator {
           input_tokens: e.tokens.inputTokens,
           output_tokens: e.tokens.outputTokens,
           total_tokens: e.tokens.totalTokens,
+          cache_read_tokens: e.tokens.cacheReadTokens,
+          cache_creation_tokens: e.tokens.cacheCreationTokens,
           cost_usd: e.tokens.costUsd,
         },
         todos,
@@ -1774,7 +1786,10 @@ export class Orchestrator {
         ...(cur.workspace.repo !== undefined ? { repo: cur.workspace.repo } : {}),
       },
     };
-    this.promptBuilder = new PromptBuilder(next.promptBody);
+    this.promptBuilder = new PromptBuilder(next.promptBody, {
+      review: this.config.tracker.review_state,
+      inProgress: this.config.tracker.in_progress_state,
+    });
   }
 
   // ---- dispatch decisions ----
@@ -1866,16 +1881,27 @@ export class Orchestrator {
     // exit handler can both reach here; the flag makes the second call a no-op (no double-count).
     if (entry.usageFlushed) return;
     const t = entry.tokens;
-    if (t.inputTokens === 0 && t.outputTokens === 0 && t.totalTokens === 0 && t.costUsd === 0)
+    if (
+      t.inputTokens === 0 &&
+      t.outputTokens === 0 &&
+      t.totalTokens === 0 &&
+      t.cacheReadTokens === 0 &&
+      t.cacheCreationTokens === 0 &&
+      t.costUsd === 0
+    )
       return;
     if (!supportsIssueWriter(this.tracker)) return;
     const tracker = this.tracker;
     const prior = entry.issue.usage;
     const cost = (prior?.costUsd ?? 0) + t.costUsd;
+    const cacheRead = (prior?.cacheReadTokens ?? 0) + t.cacheReadTokens;
+    const cacheCreation = (prior?.cacheCreationTokens ?? 0) + t.cacheCreationTokens;
     const usage: IssueUsage = {
       inputTokens: (prior?.inputTokens ?? 0) + t.inputTokens,
       outputTokens: (prior?.outputTokens ?? 0) + t.outputTokens,
       totalTokens: (prior?.totalTokens ?? 0) + t.totalTokens,
+      ...(cacheRead > 0 ? { cacheReadTokens: cacheRead } : {}),
+      ...(cacheCreation > 0 ? { cacheCreationTokens: cacheCreation } : {}),
       ...(cost > 0 ? { costUsd: cost } : {}),
       updatedAt: new Date(this.now()).toISOString(),
     };
@@ -1894,23 +1920,28 @@ export class Orchestrator {
     this.state.running.set(issue.id, entry);
     this.state.claimed.add(issue.id);
     this.state.retryAttempts.delete(issue.id);
-    // A one-shot warm resume rehydrated at boot (persisted `resume` checkpoint): consume it here so a
-    // FRESH poll dispatch (attempt 0) after a restart continues the agent's session + continuation
-    // count instead of cold-restarting. Only at attempt 0; only once.
+    // A one-shot warm resume: either rehydrated at boot (restartResumes) or persisted on the ISSUE
+    // itself (`resume` checkpoint — written when a task parks between turns OR blocks; consumed here
+    // so a blocked→released ticket resumes the agent's session instead of cold-restarting). Only at
+    // attempt 0; only once.
     const restartResume = attempt === 0 ? this.state.restartResumes.get(issue.id) : undefined;
     if (restartResume) this.state.restartResumes.delete(issue.id);
+    const issueResume = attempt === 0 && !restartResume ? issue.resume : undefined;
+    const warmResume = restartResume ?? issueResume?.sessionId;
     // attempt 0 == fresh poll dispatch (not a continuation/failure retry): reset the run of
     // consecutive continuations so the cap only counts uninterrupted continuation re-dispatches —
-    // UNLESS this is a warm restart-resume, which preserves the rehydrated count to honor the cap.
-    if (attempt === 0 && !restartResume) this.state.continuations.delete(issue.id);
+    // UNLESS this is a warm resume, which preserves the checkpointed count to honor the cap.
+    if (attempt === 0 && !warmResume) this.state.continuations.delete(issue.id);
+    if (issueResume !== undefined && issueResume.continuations > 0)
+      this.state.continuations.set(issue.id, issueResume.continuations);
     // attempt 0 starts cold; re-dispatches (continuation / failure retry) resume the carried session.
-    if (attempt === 0 && !restartResume) this.state.resumeSessions.delete(issue.id);
+    if (attempt === 0 && !warmResume) this.state.resumeSessions.delete(issue.id);
     if (attempt === 0) await this.markInProgressOnPickup(issue, entry);
     // Starting a run invalidates any prior persisted resume checkpoint; a later rememberResume writes
     // a fresh one if the task parks again with progress.
     await this.persistResume(issue.id, null);
     const resumeSessionId =
-      restartResume ?? (attempt > 0 ? this.state.resumeSessions.get(issue.id) : undefined);
+      warmResume ?? (attempt > 0 ? this.state.resumeSessions.get(issue.id) : undefined);
 
     const log = this.logger.child({ issue_id: issue.id, issue_identifier: issue.identifier });
     log.info({ attempt, ...(resumeSessionId ? { resuming: true } : {}) }, 'dispatching issue');
@@ -1963,9 +1994,18 @@ export class Orchestrator {
       this.state.totals.inputTokens += delta.inputTokens;
       this.state.totals.outputTokens += delta.outputTokens;
       this.state.totals.totalTokens += delta.totalTokens;
+      this.state.totals.cacheReadTokens += delta.cacheReadTokens;
+      this.state.totals.cacheCreationTokens += delta.cacheCreationTokens;
       this.state.totals.costUsd += delta.costUsd;
       if (ev.rateLimits !== undefined) this.state.rateLimits = ev.rateLimits;
     }
+    // Each backend run() reports PER-QUERY absolutes; a `result` closes a turn, so reset the
+    // baselines or the next turn in this same entry would be diffed against them (undercount).
+    if (ev.type === 'result') resetTurnBaseline(entry.tokens);
+    // In-flight tool tracking for the stall watchdog (a long silent tool is not a stall).
+    if (ev.type === 'tool_use' && ev.toolUseId) entry.pendingTools.add(ev.toolUseId);
+    else if (ev.type === 'tool_result' && ev.toolUseId) entry.pendingTools.delete(ev.toolUseId);
+    else if (ev.type === 'result') entry.pendingTools.clear();
     const subs = this.logSubscribers.get(entry.issue.id);
     if (subs) for (const cb of subs) cb(ev);
   }
@@ -2031,6 +2071,10 @@ export class Orchestrator {
         this.state.resumeSessions.delete(issueId);
         return;
       case 'blocked':
+        // Persist a warm-resume checkpoint BEFORE parking: when the operator answers the blocker
+        // and releases the ticket, the next dispatch resumes the agent's session (full working
+        // context) instead of restarting cold and re-deriving everything.
+        await this.rememberResume(entry);
         this.state.resumeSessions.delete(issueId);
         this.state.blocked.set(issueId, {
           issue: entry.issue,
@@ -2061,6 +2105,8 @@ export class Orchestrator {
             const continuations = (this.state.continuations.get(issueId) ?? 0) + 1;
             const cap = this.config.agent.max_continuations;
             if (cap > 0 && continuations >= cap) {
+              // Keep a warm-resume checkpoint so an operator release resumes the session.
+              await this.rememberResume(entry);
               this.state.continuations.delete(issueId);
               this.state.resumeSessions.delete(issueId);
               const reason = 'continuation cap reached without terminal state';
@@ -2183,6 +2229,15 @@ export class Orchestrator {
       const existing = this.state.retryAttempts.get(issue.id);
       if (existing) clearTimeout(existing.timer);
       this.state.retryAttempts.delete(issue.id);
+      // Keep a warm-resume checkpoint (when a session was carried) so an operator release
+      // resumes the agent's context instead of restarting cold.
+      const carriedSession = this.state.resumeSessions.get(issue.id);
+      if (carriedSession !== undefined) {
+        await this.persistResume(issue.id, {
+          sessionId: carriedSession,
+          continuations: this.state.continuations.get(issue.id) ?? 0,
+        });
+      }
       this.state.continuations.delete(issue.id);
       this.state.resumeSessions.delete(issue.id);
       this.state.blocked.set(issue.id, {
@@ -2277,8 +2332,15 @@ export class Orchestrator {
     const now = this.now();
     for (const [id, entry] of this.state.running) {
       if (this.stopIntents.has(id)) continue;
+      // An in-flight tool (build/tests) is silent but not stalled — the backend's idle/turn
+      // timers own that run; killing it here would just re-pay the whole run on retry.
+      if (entry.pendingTools.size > 0) continue;
       const last = entry.lastEventAt ?? entry.startedAt;
-      if (now - last > stallMs) {
+      // Pre-first-event setup (worktree clone / before_run of a big repo) gets a generous
+      // allowance — the backend's own watchdogs aren't armed yet, but a fresh clone can
+      // legitimately exceed the steady-state stall window.
+      const limit = entry.lastEventAt === null ? stallMs * SETUP_STALL_MULTIPLIER : stallMs;
+      if (now - last > limit) {
         this.stopIntents.set(id, 'stall');
         entry.abort.abort();
       }
@@ -2451,6 +2513,8 @@ export class Orchestrator {
           input_tokens: e.tokens.inputTokens,
           output_tokens: e.tokens.outputTokens,
           total_tokens: e.tokens.totalTokens,
+          cache_read_tokens: e.tokens.cacheReadTokens,
+          cache_creation_tokens: e.tokens.cacheCreationTokens,
           cost_usd: e.tokens.costUsd,
         },
       })),
@@ -2478,6 +2542,8 @@ export class Orchestrator {
         input_tokens: this.state.totals.inputTokens,
         output_tokens: this.state.totals.outputTokens,
         total_tokens: this.state.totals.totalTokens,
+        cache_read_tokens: this.state.totals.cacheReadTokens,
+        cache_creation_tokens: this.state.totals.cacheCreationTokens,
         cost_usd: this.state.totals.costUsd,
         seconds_running: this.state.totals.secondsRunning,
       },
@@ -2522,6 +2588,9 @@ export interface SessionInfo {
     input_tokens: number;
     output_tokens: number;
     total_tokens: number;
+    /** Prompt-cache read/write tokens (reported separately — not part of input/total). */
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
     /** Equivalent API cost in USD accrued so far this run (from the SDK's total_cost_usd). */
     cost_usd: number;
   };

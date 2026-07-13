@@ -41,6 +41,7 @@ export const claudeCliDef: AgentDef = {
   capabilityFlags: {
     '--include-partial-messages': 'partialMessages',
     '--add-dir': 'addDir',
+    '--setting-sources': 'settingSources',
   },
   buildArgs: (o, _promptOmitted, caps) => [
     '-p',
@@ -58,6 +59,11 @@ export const claudeCliDef: AgentDef = {
     // Hermetic by default: ignore the host's global/project MCP servers (which can stall a turn);
     // only Symphony's own `--mcp-config` servers load. Disabled with strictMcpConfig === false.
     ...(o.strictMcpConfig !== false ? ['--strict-mcp-config'] : []),
+    // Settings-layer parity with the SDK backend (drop the host-global `user` layer by default);
+    // gated on the installed build supporting the flag.
+    ...(o.settingSources !== undefined && caps?.settingSources
+      ? ['--setting-sources', o.settingSources.join(',')]
+      : []),
     // Live streaming deltas — opt-in and only when the installed build supports the flag.
     ...(o.streamPartialMessages && caps?.partialMessages ? ['--include-partial-messages'] : []),
     ...(o.allowedTools?.length ? ['--allowedTools', o.allowedTools.join(',')] : []),

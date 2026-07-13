@@ -19,6 +19,10 @@ export interface IssueUsage {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  /** Prompt-cache reads (the bulk of real input volume on Claude runs); omitted when unreported. */
+  cacheReadTokens?: number;
+  /** Prompt-cache writes; omitted when unreported. */
+  cacheCreationTokens?: number;
   /** Equivalent API cost in USD (from the SDK's `total_cost_usd`); omitted when unknown. */
   costUsd?: number;
   /** ISO timestamp of the last usage write. */

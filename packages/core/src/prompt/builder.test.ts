@@ -57,6 +57,14 @@ describe('PromptBuilder', () => {
     expect(out).not.toMatch(/turn \d+ of \d+/i);
   });
 
+  it('renders configured state names into the continuation guidance', () => {
+    const b = new PromptBuilder('x', { review: 'QA Review', inProgress: 'Doing' });
+    const out = b.continuation(issue);
+    expect(out).toContain('QA Review');
+    expect(out).toContain('Doing');
+    expect(out).not.toContain('Human Review');
+  });
+
   it('enriches continuation with worktree branch + git status (O3)', () => {
     const b = new PromptBuilder('x');
     const out = b.continuation(issue, { branch: 'symphony/MT-1', gitStatus: ' M src/a.ts' });

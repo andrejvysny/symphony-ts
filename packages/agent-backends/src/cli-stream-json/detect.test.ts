@@ -10,7 +10,11 @@ describe('detectAgent', () => {
   it('reports found:false for a missing binary', async () => {
     const r = await detectAgent({ binary: 'definitely-not-a-real-binary-xyz-123' });
     expect(r.found).toBe(false);
-    expect(r.capabilities).toEqual({ partialMessages: false, addDir: false });
+    expect(r.capabilities).toEqual({
+      partialMessages: false,
+      addDir: false,
+      settingSources: false,
+    });
   });
 
   it('finds a binary on PATH', async () => {

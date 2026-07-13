@@ -185,7 +185,10 @@ async function runOrchestrator(args: Args): Promise<void> {
     workspaceManager,
     config,
     logger,
-    promptBuilder: new PromptBuilder(promptBody),
+    promptBuilder: new PromptBuilder(promptBody, {
+      review: config.tracker.review_state,
+      inProgress: config.tracker.in_progress_state,
+    }),
     reload: () => store.snapshot(),
     // Factories let the dashboard live-switch the active project (rebuild tracker/mcp/workspace).
     trackerFactory: buildTracker,

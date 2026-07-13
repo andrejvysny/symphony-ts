@@ -107,6 +107,52 @@ describe('ClaudeCodeSdkBackend', () => {
     expect(result.errorCategory).toBe('response_error');
   });
 
+  it('idle watchdog is suspended while a tool_use awaits its result (long silent tool survives)', async () => {
+    queryMock.mockImplementation(({ options }: { options: { abortController: AbortController } }) =>
+      (async function* () {
+        yield { type: 'system', subtype: 'init', session_id: 's1' };
+        yield {
+          type: 'assistant',
+          message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: {} }] },
+        };
+        // Tool runs silently for LONGER than idleTimeoutMs; abort here would fail the run.
+        await new Promise<void>((resolve, reject) => {
+          const t = setTimeout(resolve, 120);
+          const sig = options.abortController.signal;
+          const onAbort = (): void => {
+            clearTimeout(t);
+            reject(new Error('aborted'));
+          };
+          if (sig.aborted) onAbort();
+          else sig.addEventListener('abort', onAbort, { once: true });
+        });
+        yield {
+          type: 'user',
+          message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] },
+        };
+        yield { type: 'result', subtype: 'success', usage: {}, total_cost_usd: 0 };
+      })(),
+    );
+    const { result } = await drain({ ...base, idleTimeoutMs: 50 });
+    expect(result.status).toBe('success');
+  });
+
+  it('idle watchdog fires on true silence (no tool pending)', async () => {
+    queryMock.mockImplementation(({ options }: { options: { abortController: AbortController } }) =>
+      (async function* () {
+        yield { type: 'system', subtype: 'init', session_id: 's1' };
+        await new Promise((_resolve, reject) => {
+          const sig = options.abortController.signal;
+          if (sig.aborted) reject(new Error('aborted'));
+          else sig.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+      })(),
+    );
+    const { result } = await drain({ ...base, idleTimeoutMs: 30 });
+    expect(result.status).toBe('error_execution');
+    expect(result.errorCategory).toBe('idle_timeout');
+  });
+
   it('categorizes a missing/unstartable claude as agent_not_found', async () => {
     queryMock.mockImplementation(() =>
       // eslint-disable-next-line require-yield
@@ -119,7 +165,7 @@ describe('ClaudeCodeSdkBackend', () => {
     expect(result.errorCategory).toBe('agent_not_found');
   });
 
-  it('maps a denied AskUserQuestion to a blocked result + input_required', async () => {
+  it('maps a denied AskUserQuestion to a blocked result + input_required with the question text', async () => {
     queryMock.mockImplementation(
       ({
         options,
@@ -130,14 +176,59 @@ describe('ClaudeCodeSdkBackend', () => {
       }) =>
         (async function* () {
           yield { type: 'system', subtype: 'init', session_id: 's1' };
-          const decision = await options.canUseTool('AskUserQuestion', {}, {});
+          const decision = await options.canUseTool(
+            'AskUserQuestion',
+            { questions: [{ question: 'Which auth provider should I use?' }] },
+            {},
+          );
           expect(decision.behavior).toBe('deny');
           yield { type: 'result', subtype: 'success', usage: {}, total_cost_usd: 0 };
         })(),
     );
     const { events, result } = await drain(base);
     expect(result.status).toBe('blocked');
+    expect(result.error).toContain('Which auth provider should I use?');
+    const req = events.find((e) => e.type === 'input_required');
+    expect(req && 'reason' in req && req.reason).toContain('Which auth provider');
+  });
+
+  it('registers a PreToolUse hook for AskUserQuestion that parks the run as blocked', async () => {
+    type Hook = (input: unknown) => Promise<{ continue?: boolean }>;
+    queryMock.mockImplementation(
+      ({
+        options,
+      }: {
+        options: { hooks: { PreToolUse: Array<{ matcher?: string; hooks: Hook[] }> } };
+      }) =>
+        (async function* () {
+          yield { type: 'system', subtype: 'init', session_id: 's1' };
+          const matcher = options.hooks.PreToolUse.find((m) => m.matcher === 'AskUserQuestion');
+          expect(matcher).toBeDefined();
+          const out = await matcher!.hooks[0]!({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'AskUserQuestion',
+            tool_input: { questions: [{ question: 'Deploy to staging or prod?' }] },
+            tool_use_id: 't1',
+          });
+          expect(out.continue).toBe(false);
+          // Hook-stopped runs may end WITHOUT a result message; blocked must still win.
+        })(),
+    );
+    const { events, result } = await drain(base);
+    expect(result.status).toBe('blocked');
+    expect(result.error).toContain('Deploy to staging or prod?');
+    expect(result.retryable).toBeUndefined();
     expect(events.some((e) => e.type === 'input_required')).toBe(true);
+  });
+
+  it('sets allowDangerouslySkipPermissions with bypassPermissions (default + explicit), not otherwise', async () => {
+    queryMock.mockImplementation(() => fromArray(SUCCESS));
+    await drain(base); // default mode = bypassPermissions
+    expect(queryMock.mock.calls.at(-1)![0].options.allowDangerouslySkipPermissions).toBe(true);
+    await drain({ ...base, permissionMode: 'bypassPermissions' });
+    expect(queryMock.mock.calls.at(-1)![0].options.allowDangerouslySkipPermissions).toBe(true);
+    await drain({ ...base, permissionMode: 'plan' });
+    expect(queryMock.mock.calls.at(-1)![0].options.allowDangerouslySkipPermissions).toBeUndefined();
   });
 
   it('layers the claude_code preset with our append + wires effort/thinking', async () => {

@@ -1160,7 +1160,10 @@ export function TicketModal(props: {
               {detail?.usage && detail.usage.total_tokens > 0 && (
                 <div class="side-row">
                   <span class="k">Usage</span>
-                  <span class="v" title="cumulative tokens (input+output) for this task">
+                  <span
+                    class="v"
+                    title={`cumulative tokens (input+output) for this task; cache read ${fmtTokens(detail.usage.cache_read_tokens)} · cache write ${fmtTokens(detail.usage.cache_creation_tokens)}`}
+                  >
                     {fmtTokens(detail.usage.total_tokens)} tok
                     {fmtCost(detail.usage.cost_usd) ? ` · ${fmtCost(detail.usage.cost_usd)}` : ''}
                   </span>

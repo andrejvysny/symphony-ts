@@ -1,6 +1,7 @@
 import {
   query,
   type CanUseTool,
+  type HookJSONOutput,
   type McpServerConfig,
   type Options,
   type SDKMessage,
@@ -15,15 +16,7 @@ import {
 } from '../backend.js';
 import type { ErrorCategory } from '@symphony/shared';
 import { classify } from '../failure-classification.js';
-
-/** Tools that mean "the agent needs a human decision" → surface as blocked. */
-const NEEDS_INPUT_TOOLS = new Set(['AskUserQuestion']);
-
-function baseToolName(name: string): string {
-  // mcp tools look like mcp__server__tool; take the trailing segment.
-  const parts = name.split('__');
-  return parts[parts.length - 1] ?? name;
-}
+import { baseToolName, blockedReasonFor, NEEDS_INPUT_TOOLS } from '../needs-input.js';
 
 function mapSubtype(subtype: string): AgentRunStatus {
   switch (subtype) {
@@ -72,20 +65,47 @@ export class ClaudeCodeSdkBackend implements CodingAgentBackend {
     let blockedReason: string | undefined;
     const canUseTool: CanUseTool = async (toolName, input) => {
       if (NEEDS_INPUT_TOOLS.has(baseToolName(toolName))) {
-        blockedReason = `agent requested operator input via ${toolName}`;
+        blockedReason = blockedReasonFor(toolName, input);
         return {
           behavior: 'deny',
-          message: 'This is a non-interactive session. Operator input is unavailable.',
+          message:
+            'Question recorded for the operator; this run is parked. Stop working — do not guess an answer.',
           interrupt: true,
         };
       }
       return { behavior: 'allow', updatedInput: input };
     };
 
+    // The sanctioned blocked-signal (system-prompt <blocked>): the agent calls AskUserQuestion and
+    // the run parks for an operator. A PreToolUse hook fires under EVERY permission mode (incl.
+    // bypassPermissions, where canUseTool may never be consulted), so this is the reliable
+    // interception; canUseTool above stays as a second net.
+    const askUserQuestionHook = async (hookInput: unknown): Promise<HookJSONOutput> => {
+      const h = hookInput as { tool_name?: string; tool_input?: unknown };
+      blockedReason = blockedReasonFor(h.tool_name ?? 'AskUserQuestion', h.tool_input);
+      return {
+        continue: false,
+        stopReason: 'operator input required; run parked for a human',
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason:
+            'Question recorded for the operator; this run is parked. Stop working — do not guess an answer.',
+        },
+      };
+    };
+
+    const permissionMode = opts.permissionMode ?? 'bypassPermissions';
     const options: Options = {
       cwd: opts.cwd,
-      permissionMode: opts.permissionMode ?? 'bypassPermissions',
+      permissionMode,
+      // The SDK requires this explicit opt-in for bypassPermissions; without it the mode may
+      // silently degrade to routing every tool through canUseTool instead of a true bypass.
+      ...(permissionMode === 'bypassPermissions' ? { allowDangerouslySkipPermissions: true } : {}),
       canUseTool,
+      hooks: {
+        PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [askUserQuestionHook] }],
+      },
       abortController: ac,
       // Live deltas only when requested (default off → full-message granularity).
       includePartialMessages: opts.streamPartialMessages ?? false,
@@ -136,26 +156,29 @@ export class ClaudeCodeSdkBackend implements CodingAgentBackend {
         : undefined;
 
     // Soft idle watchdog: abort if no SDK message arrives for `idleTimeoutMs`. Reset on every
-    // message (incl. tool activity) so long-but-active runs survive. 0/undefined disables.
+    // message, and SUSPENDED while a tool_use awaits its tool_result — a long silent Bash (test
+    // suite, build) emits nothing between the call and its result and must not be killed as idle;
+    // the hard `timeoutMs` stays the backstop for a genuinely hung tool. 0/undefined disables.
     let idledOut = false;
     const idleMs = opts.idleTimeoutMs ?? 0;
+    const pendingTools = new Set<string>();
     let idleTimer: NodeJS.Timeout | undefined;
-    const resetIdle = (): void => {
+    const armIdle = (): void => {
       if (idleMs <= 0) return;
       if (idleTimer) clearTimeout(idleTimer);
+      if (pendingTools.size > 0) return; // a tool is executing — not idle
       idleTimer = setTimeout(() => {
         idledOut = true;
         ac.abort();
       }, idleMs);
     };
-    resetIdle();
+    armIdle();
 
     try {
       for await (const msg of query({
         prompt: opts.prompt,
         options,
       }) as AsyncGenerator<SDKMessage>) {
-        resetIdle();
         switch (msg.type) {
           case 'system': {
             if (msg.subtype === 'init') {
@@ -169,6 +192,7 @@ export class ClaudeCodeSdkBackend implements CodingAgentBackend {
               if (block.type === 'text' && block.text) {
                 yield { type: 'text_delta', text: block.text, at: nowIso() };
               } else if (block.type === 'tool_use') {
+                if (block.id) pendingTools.add(block.id);
                 yield {
                   type: 'tool_use',
                   toolName: block.name ?? 'unknown',
@@ -183,6 +207,7 @@ export class ClaudeCodeSdkBackend implements CodingAgentBackend {
           case 'user': {
             for (const block of blocksOf(msg.message)) {
               if (block.type === 'tool_result') {
+                if (block.tool_use_id) pendingTools.delete(block.tool_use_id);
                 yield {
                   type: 'tool_result',
                   toolUseId: block.tool_use_id ?? '',
@@ -201,15 +226,26 @@ export class ClaudeCodeSdkBackend implements CodingAgentBackend {
             // expose a thread-cumulative total, so multi-turn-within-one-worker token totals may
             // be approximate; `max_budget_usd` is the authoritative per-run spend bound.
             const usage = msg.usage as
-              | { input_tokens?: number; output_tokens?: number }
+              | {
+                  input_tokens?: number;
+                  output_tokens?: number;
+                  cache_read_input_tokens?: number;
+                  cache_creation_input_tokens?: number;
+                }
               | undefined;
             const inputTokens = usage?.input_tokens ?? 0;
             const outputTokens = usage?.output_tokens ?? 0;
+            // Cache tokens are the bulk of real input volume on agentic runs — report them
+            // separately (NOT folded into inputTokens) so accounting reflects true throughput.
+            const cacheReadTokens = usage?.cache_read_input_tokens ?? 0;
+            const cacheCreationTokens = usage?.cache_creation_input_tokens ?? 0;
             yield {
               type: 'usage',
               inputTokens,
               outputTokens,
               totalTokens: inputTokens + outputTokens,
+              cacheReadTokens,
+              cacheCreationTokens,
               costUsd: msg.total_cost_usd,
               absolute: true,
               at: nowIso(),
@@ -220,11 +256,15 @@ export class ClaudeCodeSdkBackend implements CodingAgentBackend {
               inputTokens,
               outputTokens,
               totalTokens: inputTokens + outputTokens,
+              cacheReadTokens,
+              cacheCreationTokens,
               costUsd: msg.total_cost_usd,
               numTurns: msg.num_turns,
               ...(sessionId !== undefined ? { sessionId } : {}),
             };
             if (status === 'blocked') {
+              // Carry the captured question as the blocked reason (worker → BlockedEntry → UI).
+              result.error = blockedReason ?? 'operator input required';
               yield {
                 type: 'input_required',
                 reason: blockedReason ?? 'operator input required',
@@ -247,6 +287,8 @@ export class ClaudeCodeSdkBackend implements CodingAgentBackend {
           default:
             break;
         }
+        // Re-arm AFTER processing: a tool_use suspends the timer; the closing tool_result rearms it.
+        armIdle();
       }
     } catch (e) {
       const error = timedOut
@@ -277,7 +319,7 @@ export class ClaudeCodeSdkBackend implements CodingAgentBackend {
       if (idleTimer) clearTimeout(idleTimer);
     }
 
-    const final: RunResult = result ?? {
+    let final: RunResult = result ?? {
       status: 'error_execution',
       inputTokens: 0,
       outputTokens: 0,
@@ -285,7 +327,21 @@ export class ClaudeCodeSdkBackend implements CodingAgentBackend {
       error: 'agent produced no result message',
       errorCategory: 'response_error',
       retryable: true,
+      ...(sessionId !== undefined ? { sessionId } : {}),
     };
+    // The AskUserQuestion hook stops the run (`continue: false`); depending on the SDK build the
+    // query may end without a result message or via a throw. Blocked must win over any such
+    // failure shape — a park-for-operator is not a retryable error.
+    if (blockedReason && final.status !== 'blocked') {
+      final = {
+        ...final,
+        status: 'blocked',
+        error: blockedReason,
+      };
+      delete final.errorCategory;
+      delete final.retryable;
+      yield { type: 'input_required', reason: blockedReason, at: nowIso() };
+    }
     yield { type: 'result', result: final, at: nowIso() };
     return final;
   }

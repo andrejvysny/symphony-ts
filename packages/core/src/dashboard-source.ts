@@ -108,6 +108,9 @@ export interface IssueDetailDTO {
     input_tokens: number;
     output_tokens: number;
     total_tokens: number;
+    /** Prompt-cache read/write tokens (reported separately — not part of input/total). */
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
     cost_usd: number | null;
   } | null;
   /** Absolute path of the issue's git worktree when it exists on disk (for "Open in VS Code");
@@ -824,6 +827,8 @@ export function buildDashboardSource(
             input_tokens: live.input_tokens,
             output_tokens: live.output_tokens,
             total_tokens: live.total_tokens,
+            cache_read_tokens: live.cache_read_tokens,
+            cache_creation_tokens: live.cache_creation_tokens,
             cost_usd: live.cost_usd,
           }
         : persisted
@@ -831,6 +836,8 @@ export function buildDashboardSource(
               input_tokens: persisted.inputTokens,
               output_tokens: persisted.outputTokens,
               total_tokens: persisted.totalTokens,
+              cache_read_tokens: persisted.cacheReadTokens ?? 0,
+              cache_creation_tokens: persisted.cacheCreationTokens ?? 0,
               cost_usd: persisted.costUsd ?? null,
             }
           : null;

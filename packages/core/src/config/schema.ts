@@ -131,8 +131,10 @@ export const agentSchema = z
     max_turns: z.number().int().positive().default(2),
     /**
      * Cap on consecutive continuation re-dispatches before an issue is blocked for operator input.
-     * 0 = unlimited. Default 1 blocks on the first exhaustion (the single nudge lives inside the worker
-     * turn loop), so a still-unfinished task surfaces to a human instead of looping.
+     * NOTE the off-by-one: the cap is checked BEFORE re-dispatching, so `1` means ZERO continuation
+     * re-dispatches — the first exhaustion blocks immediately (the single finish-up nudge already
+     * lives inside the worker turn loop as turn 2). Set `2` to allow one re-dispatch, etc.;
+     * 0 = unlimited. The default surfaces a still-unfinished task to a human instead of looping.
      */
     max_continuations: z.number().int().nonnegative().default(1),
     /**
@@ -147,12 +149,18 @@ export const agentSchema = z
     /** Max consecutive failure retries before an issue is blocked for operator input. 0 = unlimited. */
     max_failure_retries: z.number().int().nonnegative().default(5),
     turn_timeout_ms: z.number().int().positive().default(3_600_000),
-    /** 0 disables stall detection. */
-    stall_timeout_ms: z.number().int().nonnegative().default(300_000),
     /**
-     * Backend idle watchdog: kill a turn that emits no events for this long (hung tool / upstream
+     * Orchestrator-side coarse stall backstop (above the backend idle watchdog, which fires first
+     * and cleaner). Tool-aware: an entry with an in-flight tool call is never treated as stalled,
+     * and the pre-first-event setup phase (worktree clone / before_run) gets 3× this allowance.
+     * 0 disables stall detection.
+     */
+    stall_timeout_ms: z.number().int().nonnegative().default(900_000),
+    /**
+     * Backend idle watchdog: kill a turn whose event stream goes silent for this long (upstream
      * stall) — faster + cleaner than the hard `turn_timeout_ms`. The timer resets on EVERY event
-     * (incl. tool activity), so long-but-active runs don't trip it. 0 disables.
+     * and is SUSPENDED while a tool_use awaits its tool_result, so a long silent build/test run
+     * doesn't trip it (`turn_timeout_ms` stays the backstop for a truly hung tool). 0 disables.
      */
     idle_timeout_ms: z.number().int().nonnegative().default(300_000),
     /** CLI backends: override the binary/base command. */

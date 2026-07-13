@@ -142,7 +142,10 @@ export function AgentsView(props: {
               )}
               {s.continuation_count > 0 && <span class="chip">↻ {s.continuation_count}</span>}
               {s.tokens.total_tokens > 0 && (
-                <span class="chip" title="tokens this run (input+output)">
+                <span
+                  class="chip"
+                  title={`tokens this run (input+output); cache read ${fmtTokens(s.tokens.cache_read_tokens)} · cache write ${fmtTokens(s.tokens.cache_creation_tokens)}`}
+                >
                   ⛁ {fmtTokens(s.tokens.total_tokens)}
                   {fmtCost(s.tokens.cost_usd) ? ` · ${fmtCost(s.tokens.cost_usd)}` : ''}
                 </span>
@@ -250,7 +253,10 @@ export function AgentDrawer(props: {
               <span class="n">{dur(secondsSince(s.started_at, props.now))}</span>
               <span class="k">elapsed</span>
             </div>
-            <div class="stat">
+            <div
+              class="stat"
+              title={`input+output; cache read ${fmtTokens(s.tokens.cache_read_tokens)} · cache write ${fmtTokens(s.tokens.cache_creation_tokens)}`}
+            >
               <span class="n">
                 {fmtTokens(s.tokens.total_tokens)}
                 {fmtCost(s.tokens.cost_usd) ? <small>{fmtCost(s.tokens.cost_usd)}</small> : null}

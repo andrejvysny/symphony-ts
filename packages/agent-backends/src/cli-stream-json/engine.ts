@@ -87,22 +87,25 @@ export async function* runAgentDef(
       : undefined;
 
   // Soft idle watchdog: reset on every stdout line; SIGTERM (then SIGKILL after a grace) when the
-  // stream goes silent for `idleTimeoutMs`. Catches hung tools / upstream stalls long before the
-  // hard `timeoutMs`. 0 disables.
+  // stream goes silent for `idleTimeoutMs`. SUSPENDED while a tool_use awaits its tool_result —
+  // a long silent Bash (test suite, build) emits no lines while running and must not be killed as
+  // idle; the hard `timeoutMs` stays the backstop. 0 disables.
   let idledOut = false;
   const idleMs = opts.idleTimeoutMs ?? 0;
+  const pendingTools = new Set<string>();
   let idleTimer: NodeJS.Timeout | undefined;
   let idleKillTimer: NodeJS.Timeout | undefined;
-  const resetIdle = (): void => {
+  const armIdle = (): void => {
     if (idleMs <= 0) return;
     if (idleTimer) clearTimeout(idleTimer);
+    if (pendingTools.size > 0) return; // a tool is executing — not idle
     idleTimer = setTimeout(() => {
       idledOut = true;
       child.kill('SIGTERM');
       idleKillTimer = setTimeout(() => child.kill('SIGKILL'), IDLE_GRACE_MS);
     }, idleMs);
   };
-  resetIdle();
+  armIdle();
 
   const stderrChunks: string[] = [];
   child.stderr?.on('data', (d: Buffer) => {
@@ -129,8 +132,10 @@ export async function* runAgentDef(
 
   const rl = createInterface({ input: child.stdout!, crlfDelay: Infinity });
   for await (const line of rl) {
-    resetIdle();
+    const before = collected.length;
     yield* emitForLine(def, ctx, line, collected, rawDropped);
+    trackPendingTools(pendingTools, collected, before);
+    armIdle();
   }
 
   const { code: exitCode, exitSignal } = await exitPromise;
@@ -178,6 +183,15 @@ function applyBudget(result: RunResult, maxBudgetUsd: number | undefined): RunRe
     error: `cost budget exceeded ($${result.costUsd} > $${maxBudgetUsd})`,
     retryable: false,
   };
+}
+
+/** Track in-flight tool calls from newly collected events (idle watchdog suspension). */
+function trackPendingTools(pending: Set<string>, events: AgentEvent[], from: number): void {
+  for (let i = from; i < events.length; i++) {
+    const e = events[i];
+    if (e?.type === 'tool_use' && e.toolUseId) pending.add(e.toolUseId);
+    else if (e?.type === 'tool_result' && e.toolUseId) pending.delete(e.toolUseId);
+  }
 }
 
 /** Fold captured non-JSON stdout lines into the stderr diagnostics so they aren't silently lost. */
@@ -261,10 +275,12 @@ async function* runViaTmux(
   let buffer = '';
 
   // Idle watchdog (wall-clock; the tmux session runs in real time): kill the session if no new
-  // event is drained for `idleTimeoutMs`. 0 disables.
+  // event is drained for `idleTimeoutMs`. Suspended while a tool_use awaits its tool_result
+  // (long silent builds/tests must not be killed as idle). 0 disables.
   let idledOut = false;
   let budgetKilled = false;
   const idleMs = opts.idleTimeoutMs ?? 0;
+  const pendingTools = new Set<string>();
   let lastActivity = Date.now();
   const latestCostUsd = (): number => {
     for (let i = collected.length - 1; i >= 0; i--) {
@@ -299,13 +315,14 @@ async function* runViaTmux(
     const before = collected.length;
     yield* drain();
     if (collected.length > before) lastActivity = Date.now();
+    trackPendingTools(pendingTools, collected, before);
     if (opts.maxBudgetUsd !== undefined && latestCostUsd() > opts.maxBudgetUsd) {
       budgetKilled = true;
       await tmux.killSession(sessionName);
       break;
     }
     if (!(await tmux.hasSession(sessionName))) break;
-    if (idleMs > 0 && Date.now() - lastActivity > idleMs) {
+    if (idleMs > 0 && pendingTools.size === 0 && Date.now() - lastActivity > idleMs) {
       idledOut = true;
       await tmux.killSession(sessionName);
       break;

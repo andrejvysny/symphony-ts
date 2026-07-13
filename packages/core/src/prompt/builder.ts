@@ -1,6 +1,7 @@
 import { Liquid } from 'liquidjs';
 import type { NormalizedIssue } from '@symphony/shared';
 import { ConfigError } from '@symphony/shared';
+import { DEFAULT_PROMPT_STATE_NAMES, type PromptStateNames } from './system-prompt.js';
 
 const DEFAULT_PROMPT = `You are working on an issue from the tracker.
 
@@ -18,11 +19,17 @@ export interface PromptContext {
 export class PromptBuilder {
   private readonly engine: Liquid;
   private readonly template: string;
+  private readonly states: PromptStateNames;
 
-  constructor(promptBody: string) {
+  constructor(promptBody: string, states?: Partial<PromptStateNames>) {
     // Strict: unknown variables and filters MUST fail rendering (SPEC §5.4).
     this.engine = new Liquid({ strictVariables: true, strictFilters: true });
     this.template = promptBody.trim().length > 0 ? promptBody : DEFAULT_PROMPT;
+    // Configured workflow state names for the continuation guidance (empty string = default).
+    this.states = {
+      review: states?.review || DEFAULT_PROMPT_STATE_NAMES.review,
+      inProgress: states?.inProgress || DEFAULT_PROMPT_STATE_NAMES.inProgress,
+    };
   }
 
   build(issue: NormalizedIssue, attempt: number | null): string {
@@ -62,10 +69,13 @@ export class PromptBuilder {
       );
     }
     lines.push(
+      'First call tracker_get_task to re-read the issue — an operator may have answered a blocker ' +
+        'or left new guidance in the comments since your last turn.',
       'Resume from your last commit — do not redo work you have already done. If the change is ' +
         'complete, verify it, commit, then post a summary comment with the verification output and ' +
-        'commit SHA and move the issue to "Human Review". If you are genuinely blocked, state the ' +
-        'specific blocker in plain text and leave the issue in "In Progress".',
+        `commit SHA and move the issue to "${this.states.review}". If you are genuinely blocked, post a ` +
+        'comment describing the specific blocker, then call AskUserQuestion with that question to ' +
+        `park this run for an operator, leaving the issue in "${this.states.inProgress}".`,
     );
     return lines.join('\n');
   }

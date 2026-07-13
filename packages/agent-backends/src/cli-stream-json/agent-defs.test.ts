@@ -12,9 +12,23 @@ describe('claudeCliDef.buildArgs', () => {
     );
   });
 
+  it('gates --setting-sources on probed capability (SDK hermeticity parity)', () => {
+    const caps = { partialMessages: false, addDir: false, settingSources: true };
+    const noCaps = { partialMessages: false, addDir: false, settingSources: false };
+    const opts = { ...base, settingSources: ['project', 'local'] as ['project', 'local'] };
+    const args = claudeCliDef.buildArgs(opts, true, caps);
+    const i = args.indexOf('--setting-sources');
+    expect(i).toBeGreaterThan(-1);
+    expect(args[i + 1]).toBe('project,local');
+    // Build lacks the flag → omitted.
+    expect(claudeCliDef.buildArgs(opts, true, noCaps)).not.toContain('--setting-sources');
+    // No settingSources requested → omitted.
+    expect(claudeCliDef.buildArgs(base, true, caps)).not.toContain('--setting-sources');
+  });
+
   it('gates --include-partial-messages on opt-in AND probed capability (O4)', () => {
-    const on = { partialMessages: true, addDir: false };
-    const off = { partialMessages: false, addDir: false };
+    const on = { partialMessages: true, addDir: false, settingSources: false };
+    const off = { partialMessages: false, addDir: false, settingSources: false };
     expect(claudeCliDef.buildArgs({ ...base, streamPartialMessages: true }, true, on)).toContain(
       '--include-partial-messages',
     );

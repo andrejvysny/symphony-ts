@@ -169,6 +169,9 @@ export interface IssueDetailDTO {
     input_tokens: number;
     output_tokens: number;
     total_tokens: number;
+    /** Prompt-cache read/write tokens (reported separately — not part of input/total). */
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
     cost_usd: number | null;
   } | null;
   /** Absolute worktree path when it exists on disk (for "Open in VS Code"); null otherwise. */
@@ -200,6 +203,9 @@ export interface SessionInfo {
     input_tokens: number;
     output_tokens: number;
     total_tokens: number;
+    /** Prompt-cache read/write tokens (reported separately — not part of input/total). */
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
     cost_usd: number;
   };
   /** The agent's own plan: its latest TodoWrite todo list (null until it writes one). */
@@ -268,6 +274,9 @@ export interface CodexTotals {
   input_tokens: number;
   output_tokens: number;
   total_tokens: number;
+  /** Prompt-cache read/write tokens (reported separately — not part of input/total). */
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
   cost_usd: number;
   seconds_running: number;
 }

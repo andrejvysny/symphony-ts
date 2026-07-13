@@ -194,6 +194,34 @@ describe('Orchestrator', () => {
     expect(await orchestrator.unblock('b1')).toEqual({ unblocked: false });
   });
 
+  it('a blocked ticket keeps a resume checkpoint and unblock re-dispatch resumes the session', async () => {
+    const backend = new MockBackend([
+      { status: 'blocked', reason: 'which auth provider?' },
+      { status: 'success' },
+    ]);
+    const { orchestrator, tracker } = setup({
+      issues: [makeIssue({ id: 'b2', state: 'Todo' })],
+      backend,
+    });
+
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(orchestrator.snapshot().counts.blocked).toBe(1);
+    // Blocking persisted a warm-resume checkpoint (the session had started).
+    const saved = (await tracker.fetchAllIssues()).find((i) => i.id === 'b2')?.resume;
+    expect(saved?.sessionId).toBe('sess-1');
+
+    await orchestrator.unblock('b2');
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+
+    expect(backend.calls.length).toBe(2);
+    // The release re-dispatch resumes the blocked session with a re-orient prompt, not a cold
+    // full delegation (the session already carries the task + the agent's working context).
+    expect(backend.calls[1]!.resumeSessionId).toBe('sess-1');
+    expect(backend.calls[1]!.prompt).toContain('pick up where you left off');
+  });
+
   it('A1: a blocked ticket persists a durable hold and is NOT re-dispatched after restart', async () => {
     const backend = new MockBackend([{ status: 'blocked', reason: 'need input' }]);
     const { orchestrator, tracker, config } = setup({
@@ -703,6 +731,73 @@ describe('Orchestrator', () => {
     expect(snap.counts.running).toBe(0);
     expect(snap.counts.retrying).toBe(1);
     expect(snap.retrying[0]!.delay_type).toBe('failure');
+  });
+
+  it('does NOT stall-kill a worker with an in-flight tool call (long silent build)', async () => {
+    const backend: CodingAgentBackend = {
+      kind: 'toolgated',
+      async *run(opts: RunOptions): AsyncGenerator<AgentEvent, RunResult, void> {
+        const at = new Date(0).toISOString();
+        yield { type: 'session_started', sessionId: 'g', at };
+        yield { type: 'tool_use', toolName: 'Bash', toolUseId: 't1', input: {}, at };
+        await new Promise<void>((resolve) => {
+          if (opts.signal?.aborted) return resolve();
+          opts.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return { status: 'success', inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+      },
+    };
+    const { orchestrator } = setup({
+      issues: [makeIssue({ id: 'tg', state: 'Todo' })],
+      backend,
+      config: { agent: { max_turns: 1, stall_timeout_ms: 5_000 } },
+    });
+
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(orchestrator.snapshot().counts.running).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(60_000); // far past the stall window
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    // The tool_result is still pending → not a stall; the backend's own timers bound the run.
+    expect(orchestrator.snapshot().counts.running).toBe(1);
+    await orchestrator.stop();
+  });
+
+  it('gives the pre-first-event setup phase a 3× stall allowance', async () => {
+    // Emits NOTHING (as if worktree clone / before_run were still running).
+    const backend: CodingAgentBackend = {
+      kind: 'silent',
+      // eslint-disable-next-line require-yield
+      async *run(opts: RunOptions): AsyncGenerator<AgentEvent, RunResult, void> {
+        await new Promise<void>((resolve) => {
+          if (opts.signal?.aborted) return resolve();
+          opts.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return { status: 'success', inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+      },
+    };
+    const { orchestrator } = setup({
+      issues: [makeIssue({ id: 'su', state: 'Todo' })],
+      backend,
+      config: { agent: { max_turns: 1, stall_timeout_ms: 5_000 } },
+    });
+
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(orchestrator.snapshot().counts.running).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(6_000); // past 1× but under 3×
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(orchestrator.snapshot().counts.running).toBe(1); // setup allowance holds
+
+    await vi.advanceTimersByTimeAsync(10_000); // past 3× (15s)
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(orchestrator.snapshot().counts.running).toBe(0); // stall fires at the setup bound
+    await orchestrator.stop();
   });
 
   it('runs startup terminal cleanup before polling', async () => {

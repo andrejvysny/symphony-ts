@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { emptyTokenState, integrateUsage } from './token-accounting.js';
+import { emptyTokenState, integrateUsage, resetTurnBaseline } from './token-accounting.js';
 
 const at = new Date(0).toISOString();
 
@@ -63,6 +63,56 @@ describe('integrateUsage', () => {
     });
     expect(d.totalTokens).toBe(0);
     expect(s.totalTokens).toBe(0);
+  });
+
+  it('tracks cache read/creation tokens separately from input', () => {
+    const s = emptyTokenState();
+    const d = integrateUsage(s, {
+      type: 'usage',
+      inputTokens: 100,
+      outputTokens: 50,
+      totalTokens: 150,
+      cacheReadTokens: 90_000,
+      cacheCreationTokens: 4_000,
+      absolute: true,
+      at,
+    });
+    expect(d.cacheReadTokens).toBe(90_000);
+    expect(d.cacheCreationTokens).toBe(4_000);
+    expect(s.cacheReadTokens).toBe(90_000);
+    expect(s.cacheCreationTokens).toBe(4_000);
+    // Cache tokens never leak into input/total.
+    expect(s.inputTokens).toBe(100);
+    expect(s.totalTokens).toBe(150);
+  });
+
+  it('resetTurnBaseline: a new turn counts its per-query absolutes in full, not diffed vs the prior turn', () => {
+    const s = emptyTokenState();
+    // Turn 1 reports U1 = 200 total.
+    integrateUsage(s, {
+      type: 'usage',
+      inputTokens: 150,
+      outputTokens: 50,
+      totalTokens: 200,
+      cacheReadTokens: 1_000,
+      absolute: true,
+      at,
+    });
+    // Turn boundary (the `result` event) — each run() reports per-query absolutes.
+    resetTurnBaseline(s);
+    // Turn 2 reports U2 = 120 total; without the reset this would count max(0, 120−200) = 0.
+    const d = integrateUsage(s, {
+      type: 'usage',
+      inputTokens: 100,
+      outputTokens: 20,
+      totalTokens: 120,
+      cacheReadTokens: 500,
+      absolute: true,
+      at,
+    });
+    expect(d.totalTokens).toBe(120);
+    expect(s.totalTokens).toBe(320); // 200 + 120, both turns fully counted
+    expect(s.cacheReadTokens).toBe(1_500);
   });
 
   it('accumulates costUsd as an absolute delta, never negative', () => {

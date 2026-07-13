@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -14,7 +15,7 @@ import type { Tracker } from '@symphony/tracker';
 import { resolveAgentEnv } from '../config/agent-env.js';
 import type { SymphonyConfig } from '../config/resolve.js';
 import { PromptBuilder } from '../prompt/builder.js';
-import { DEFAULT_AGENT_SYSTEM_PROMPT } from '../prompt/system-prompt.js';
+import { buildAgentSystemPrompt } from '../prompt/system-prompt.js';
 import { assertCwdIsWorkspace } from '../workspace/path-safety.js';
 import type { IWorkspaceManager } from '../workspace/manager.js';
 
@@ -30,6 +31,8 @@ export function redactSecrets(line: string, literal?: string): string {
 
 /** Best-effort `git status --porcelain` summary for the continuation prompt (capped, never throws). */
 async function gitStatusSummary(cwd: string): Promise<string | undefined> {
+  // Skip the spawn entirely for a nonexistent dir (also keeps fake-workspace tests spawn-free).
+  if (!existsSync(cwd)) return undefined;
   try {
     const { stdout } = await execFileAsync('git', ['status', '--porcelain'], {
       cwd,
@@ -105,8 +108,12 @@ export async function runWorker(deps: WorkerDeps, ctx: WorkerContext): Promise<W
       if (ctx.signal.aborted) return { kind: 'aborted' };
       assertCwdIsWorkspace(ws.path, ws.path);
 
+      // Full delegation prompt ONLY on a cold turn 1. A resumed session (resume-on-failure /
+      // continuation re-dispatch / warm restart) already carries the full task in its history —
+      // re-sending it would duplicate context and invite a from-scratch re-plan; resume is gated
+      // on sideEffectSeen, so the session provably received the original delegation.
       let prompt: string;
-      if (turn === 1) {
+      if (turn === 1 && sessionId === undefined) {
         prompt = promptBuilder.build(issue, ctx.attempt);
       } else {
         const contCtx: { branch?: string; gitStatus?: string } = {};
@@ -131,7 +138,12 @@ export async function runWorker(deps: WorkerDeps, ctx: WorkerContext): Promise<W
         settingSources: config.agent.setting_sources,
         strictMcpConfig: config.agent.strict_mcp_config,
         streamPartialMessages: config.agent.stream_partial_messages,
-        systemPrompt: config.agent.system_prompt ?? DEFAULT_AGENT_SYSTEM_PROMPT,
+        systemPrompt:
+          config.agent.system_prompt ??
+          buildAgentSystemPrompt({
+            review: config.tracker.review_state,
+            inProgress: config.tracker.in_progress_state,
+          }),
         issueRef: { id: issue.id, identifier: issue.identifier, title: issue.title },
       };
       if (config.agent.model !== undefined) runOpts.model = config.agent.model;

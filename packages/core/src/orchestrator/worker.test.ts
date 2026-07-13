@@ -48,6 +48,37 @@ describe('runWorker — one delegation + one nudge', () => {
     expect(outcome).toEqual({ kind: 'completed', disposition: 'exhausted' });
   });
 
+  it('sends a resume prompt, NOT the full delegation, when turn 1 resumes a session', async () => {
+    const backend = new MockBackend([{ status: 'success' }]);
+    const config = testConfig({
+      agent: { max_turns: 2, stall_timeout_ms: 0, persist_run_log: false },
+    });
+    const issue = makeIssue({ id: 'res1', identifier: 'RES-1', state: 'In Progress' });
+    const tracker = new MemoryTracker({
+      issues: [issue],
+      activeStates: config.tracker.active_states,
+      terminalStates: config.tracker.terminal_states,
+    });
+    tracker.setState('res1', 'Human Review'); // agent finishes on the resumed turn
+
+    await runWorker(
+      {
+        tracker,
+        workspaceManager: new FakeWorkspaceManager(),
+        promptBuilder: new PromptBuilder('do {{ issue.identifier }}'),
+        backend,
+        config,
+      },
+      { ...ctx(issue), resumeSessionId: 'sess-prior' },
+    );
+
+    expect(backend.calls.length).toBe(1);
+    // The resumed session already holds the full task — turn 1 must re-orient, not re-delegate.
+    expect(backend.calls[0]!.prompt).not.toBe('do RES-1');
+    expect(backend.calls[0]!.prompt).toContain('pick up where you left off');
+    expect(backend.calls[0]!.resumeSessionId).toBe('sess-prior');
+  });
+
   it('completes in a single delegation when the agent parks the issue (no nudge)', async () => {
     const backend = new MockBackend([{ status: 'success' }]);
     const config = testConfig({

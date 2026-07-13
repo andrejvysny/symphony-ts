@@ -39,6 +39,12 @@ export { WorkflowStore, type WorkflowSnapshot } from './workflow/store.js';
 
 // prompt
 export { PromptBuilder, type PromptContext } from './prompt/builder.js';
+export {
+  buildAgentSystemPrompt,
+  DEFAULT_AGENT_SYSTEM_PROMPT,
+  DEFAULT_PROMPT_STATE_NAMES,
+  type PromptStateNames,
+} from './prompt/system-prompt.js';
 
 // workspace
 export { WorkspaceManager, type Workspace, type IWorkspaceManager } from './workspace/manager.js';

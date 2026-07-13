@@ -125,7 +125,11 @@ behind one `CodingAgentBackend` interface — Claude Agent SDK and a CLI stream-
   `symphony_submit_order`; the proposal persists as a batch `OrderRun` artifact (`OrderStore`,
   `<projectDir>/orders/<runId>.json`). Dispatch order = `rank` primary in `sortForDispatch`. UI:
   `apps/dashboard/client/src/sequence.tsx`.
-- Token accounting uses absolute totals only (delta = max(0, next − lastReported)).
+- Token accounting uses absolute totals only (delta = max(0, next − lastReported)), with the
+  baseline reset at each turn boundary (`resetTurnBaseline` on the `result` event) because each
+  backend run() reports PER-QUERY absolutes, not thread-cumulative ones. Prompt-cache tokens
+  (`cacheReadTokens`/`cacheCreationTokens`) are tracked as separate fields — never folded into
+  input/total — through usage events, `TokenState`, `Totals`, and the persisted `IssueUsage`.
 - Worktree-mode workspaces/branches are preserved after success; on a terminal transition the
   orchestrator runs `finalizeTerminal` — for a **completed** terminal (Done/Closed) it merges the issue
   branch into `base_branch` (when `merge_on_accept`) so the next worktree builds on top, then cleans up;
@@ -165,10 +169,24 @@ behind one `CodingAgentBackend` interface — Claude Agent SDK and a CLI stream-
   `agent.max_failure_retries` (default 5; `0` = unlimited), then `blocked`. Never retry a hard budget stop.
 - **Idle watchdog** (`agent.idle_timeout_ms`, default 300s, `0` disables) lives **inside** the backends
   (`engine.ts` + `claude-sdk-backend.ts`): resets on every event, kills a silent turn → `idle_timeout`
-  (retryable), distinct from the hard `turn_timeout_ms` and the coarse orchestrator `stall_timeout_ms`.
+  (retryable). It is **tool-aware**: SUSPENDED while a `tool_use` awaits its `tool_result` (a long
+  silent build/test run is not idle; `turn_timeout_ms` stays the backstop for a truly hung tool).
+  The coarse orchestrator `stall_timeout_ms` (default 900s) is likewise tool-aware (skips entries
+  with in-flight tools, via `RunningEntry.pendingTools`) and gives the pre-first-event setup phase
+  (worktree clone / before_run) a 3× allowance.
 - **Resume-on-failure** (`state.resumeSessions`): a retryable failure (or a continuation) carries the
   agent's `sessionId` to the next dispatch **only if a side-effect occurred** (a `tool_use`/`tool_result`
-  was seen) — else cold restart. Cleared on terminal/blocked/nonactive/fresh-poll dispatch (no leak).
+  was seen) — else cold restart. Cleared on terminal/nonactive/fresh-poll dispatch. A **blocked** exit
+  persists a warm-resume checkpoint (`issue.resume`) instead, so an operator release re-dispatch
+  resumes the session. Any turn-1 dispatch with a resume session sends the short `continuation()`
+  re-orient prompt (which tells the agent to re-read the ticket comments), NOT the full delegation —
+  the session already carries the task.
+- **Blocked signal**: the system prompt sanctions `AskUserQuestion` as THE way an agent declares a
+  blocker (after posting a comment + committing WIP). The SDK backend intercepts it via a
+  `PreToolUse` hook (fires under every permission mode) + `canUseTool`, and the claude-cli parser
+  maps the tool_use to `input_required` — all capture the QUESTION TEXT as the blocked reason shown
+  to the operator. `allowDangerouslySkipPermissions: true` is set whenever the permission mode is
+  `bypassPermissions` (SDK requirement).
 - **Detection** runs once at `Orchestrator.start()` (`agent-backends` `detectAgent`): PATH + version +
   `--help` capability probe (cached). A missing binary fails `dispatchPreflight` (skip-with-reason, not
   an opaque exit-127). Capability flags gate optional CLI args (e.g. `--include-partial-messages`).

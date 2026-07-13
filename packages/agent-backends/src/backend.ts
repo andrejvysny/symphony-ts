@@ -85,6 +85,9 @@ export interface RunResult {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  /** Prompt-cache read/write tokens (reported separately — NOT included in inputTokens). */
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
   costUsd?: number;
   numTurns?: number;
   error?: string;
@@ -115,6 +118,9 @@ export type AgentEvent =
       inputTokens?: number;
       outputTokens?: number;
       totalTokens?: number;
+      /** Prompt-cache read/write tokens (reported separately — NOT included in inputTokens). */
+      cacheReadTokens?: number;
+      cacheCreationTokens?: number;
       costUsd?: number;
       rateLimits?: unknown;
       /** true = absolute thread totals; false = per-turn delta (SPEC §13.5). */

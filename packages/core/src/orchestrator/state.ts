@@ -25,6 +25,10 @@ export interface RunningEntry {
   tokens: TokenState;
   /** Rolling buffer of recent agent events for the live-log console (capped). */
   eventBuffer: AgentEvent[];
+  /** In-flight tool calls (tool_use seen, tool_result pending) — exempts the entry from the
+   * stall watchdog while a long silent tool (build/tests) runs; the backend's hard turn
+   * timeout stays the backstop. Cleared at each turn boundary. */
+  pendingTools: Set<string>;
   /** Set once this run's token usage has been persisted, so a stop-flush + exit handler don't
    * double-count (persistUsage accumulates prior+delta, so it must run at most once per run). */
   usageFlushed?: boolean;
@@ -95,6 +99,8 @@ export interface Totals {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
   costUsd: number;
   secondsRunning: number;
 }
@@ -145,7 +151,15 @@ export function createState(): OrchestratorState {
     planRuns: new Map(),
     orderRuns: new Map(),
     pendingAsks: new Map(),
-    totals: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, secondsRunning: 0 },
+    totals: {
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      costUsd: 0,
+      secondsRunning: 0,
+    },
     rateLimits: null,
     pollCheckInProgress: false,
     tickTimer: null,
@@ -172,5 +186,6 @@ export function newRunningEntry(
     retryAttempt: attempt,
     tokens: emptyTokenState(),
     eventBuffer: [],
+    pendingTools: new Set(),
   };
 }

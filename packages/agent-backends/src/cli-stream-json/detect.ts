@@ -11,6 +11,8 @@ export interface AgentCapabilities {
   partialMessages: boolean;
   /** Supports `--add-dir`. */
   addDir: boolean;
+  /** Supports `--setting-sources` (hermetic settings-layer selection, SDK parity). */
+  settingSources: boolean;
 }
 
 export interface DetectionResult {
@@ -34,7 +36,7 @@ export interface DetectOptions {
 const cache = new Map<string, DetectionResult>();
 
 function emptyCaps(): AgentCapabilities {
-  return { partialMessages: false, addDir: false };
+  return { partialMessages: false, addDir: false, settingSources: false };
 }
 
 /** Resolve a binary to an absolute path: a path with a separator is checked directly, else PATH-scanned. */
