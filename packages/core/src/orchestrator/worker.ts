@@ -11,6 +11,7 @@ import type {
 } from '@symphony/agent-backends';
 import type { ErrorCategory, NormalizedIssue } from '@symphony/shared';
 import type { Tracker } from '@symphony/tracker';
+import { resolveAgentEnv } from '../config/agent-env.js';
 import type { SymphonyConfig } from '../config/resolve.js';
 import { PromptBuilder } from '../prompt/builder.js';
 import { DEFAULT_AGENT_SYSTEM_PROMPT } from '../prompt/system-prompt.js';
@@ -150,6 +151,9 @@ export async function runWorker(deps: WorkerDeps, ctx: WorkerContext): Promise<W
       if (config.agent.disallowed_tools !== undefined)
         runOpts.disallowedTools = config.agent.disallowed_tools;
       if (deps.mcpConfig !== undefined) runOpts.mcpConfig = deps.mcpConfig;
+      // Per-project Claude account selection (CLAUDE_CONFIG_DIR + any env), project-overrides-global.
+      const agentEnv = resolveAgentEnv(config);
+      if (Object.keys(agentEnv).length > 0) runOpts.env = agentEnv;
       if (sessionId !== undefined) runOpts.resumeSessionId = sessionId;
       // tmux supervision applies to CLI subprocess backends only; the in-process
       // claude-sdk backend has no subprocess to attach/log/kill.

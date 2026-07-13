@@ -130,6 +130,7 @@ export function CreateProjectModal(props: {
   const [identifier, setIdentifier] = useState('');
   const [idEdited, setIdEdited] = useState(false);
   const [repo, setRepo] = useState('');
+  const [configDir, setConfigDir] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -150,6 +151,7 @@ export function CreateProjectModal(props: {
         name: name.trim(),
         identifier: identifier.trim(),
         repo: repo.trim(),
+        ...(configDir.trim() ? { config_dir: configDir.trim() } : {}),
       });
       props.onCreated(created);
     } catch (e) {
@@ -199,6 +201,19 @@ export function CreateProjectModal(props: {
             first switch.
           </span>
         </label>
+        <label class="field">
+          <span>Claude config dir (optional)</span>
+          <input
+            data-test="project-config-dir"
+            placeholder="~/.claude-personal"
+            value={configDir}
+            onInput={(e) => setConfigDir((e.target as HTMLInputElement).value)}
+          />
+          <span class="field-hint">
+            Sets CLAUDE_CONFIG_DIR for this project's agent runs — pick which local Claude
+            login/subscription it uses. Leave blank to use the default account.
+          </span>
+        </label>
         <div class="modal-actions">
           <button class="btn ghost sm" onClick={props.onClose}>
             Cancel
@@ -230,9 +245,11 @@ export function ManageProjectsModal(props: {
   const hasActive = props.projects.some((p) => p.active);
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [edit, setEdit] = useState<{ id: string; field: 'name' | 'repo'; value: string } | null>(
-    null,
-  );
+  const [edit, setEdit] = useState<{
+    id: string;
+    field: 'name' | 'repo' | 'config_dir';
+    value: string;
+  } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
 
   const run = async (id: string, fn: () => Promise<unknown>) => {
@@ -253,8 +270,14 @@ export function ManageProjectsModal(props: {
     const value = edit.value.trim();
     const { id, field } = edit;
     setEdit(null);
-    if (!value) return;
-    const patch = field === 'repo' ? { repo: value } : { name: value };
+    // config_dir accepts an empty value (clears the per-project account → inherit global default).
+    if (!value && field !== 'config_dir') return;
+    const patch =
+      field === 'repo'
+        ? { repo: value }
+        : field === 'config_dir'
+          ? { config_dir: value }
+          : { name: value };
     await run(id, () => api.updateProject(id, patch));
   };
 
@@ -300,7 +323,13 @@ export function ManageProjectsModal(props: {
                         autofocus
                         data-test="pm-edit-input"
                         value={ed.value}
-                        placeholder={ed.field === 'repo' ? '~/code/my-project' : 'Project name'}
+                        placeholder={
+                          ed.field === 'repo'
+                            ? '~/code/my-project'
+                            : ed.field === 'config_dir'
+                              ? '~/.claude-personal (blank = default account)'
+                              : 'Project name'
+                        }
                         onInput={(e) =>
                           setEdit({ ...ed, value: (e.target as HTMLInputElement).value })
                         }
@@ -327,9 +356,16 @@ export function ManageProjectsModal(props: {
                       )}
                     </div>
                   ) : (
-                    <div class="pm-sub">
-                      {p.repo_path ?? p.repo ?? (p.registered ? '—' : 'on disk, unregistered')}
-                    </div>
+                    <>
+                      <div class="pm-sub">
+                        {p.repo_path ?? p.repo ?? (p.registered ? '—' : 'on disk, unregistered')}
+                      </div>
+                      {p.config_dir && (
+                        <div class="pm-sub" data-test="pm-account" title="CLAUDE_CONFIG_DIR">
+                          account: {p.config_dir}
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
                 {!ed && (
@@ -376,6 +412,21 @@ export function ManageProjectsModal(props: {
                           }
                         >
                           Re-point
+                        </button>
+                        <button
+                          class="btn ghost sm"
+                          data-test="pm-account"
+                          disabled={rowBusy}
+                          title="Set the Claude account (CLAUDE_CONFIG_DIR) for this project"
+                          onClick={() =>
+                            setEdit({
+                              id: p.project_id,
+                              field: 'config_dir',
+                              value: p.config_dir ?? '',
+                            })
+                          }
+                        >
+                          Account
                         </button>
                         {confirmRemove === p.project_id ? (
                           <span class="pm-confirm" data-test="pm-confirm-remove">

@@ -34,6 +34,11 @@ projects:
   #   project_id: backend       # the project's dir key under <data_root>/projects/
   #   repo: ~/code/backend
   #   identifier: BE            # issue id prefix → BE-1, BE-2, …
+  #   config_dir: ~/.claude-personal   # per-project Claude account (CLAUDE_CONFIG_DIR); overrides
+  #                                    # agent.config_dir. Selects which local Claude login this
+  #                                    # project's agent runs use. (A shell alias like `claude-personal`
+  #                                    # can't be spawned — the account is chosen by this env var.)
+  #   env: { ANTHROPIC_API_KEY: $BE_KEY }  # advanced: extra agent env (escape hatch), overrides agent.env
 
 polling:
   interval_ms: 5000
@@ -74,6 +79,9 @@ agent:
   #                                # Omit to leave uncapped so one delegation runs to completion.
   # model: claude-opus-4-8         # optional model override
   # effort: high                   # low | medium | high | xhigh | max (reasoning depth; default high)
+  # config_dir: ~/.claude          # global default Claude account (CLAUDE_CONFIG_DIR) for agent runs;
+  #                                # a project's `config_dir` overrides it. Selects the local login.
+  # env: { }                       # global default extra agent env (a project's `env` overrides per key)
   # thinking: adaptive             # adaptive (Claude decides) | disabled
   # max_budget_usd: 5              # optional per-turn budget cap (claude-sdk)
   # system_prompt: |               # override the built-in Claude-optimized operating contract

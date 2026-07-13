@@ -25,6 +25,9 @@ export interface RunningEntry {
   tokens: TokenState;
   /** Rolling buffer of recent agent events for the live-log console (capped). */
   eventBuffer: AgentEvent[];
+  /** Set once this run's token usage has been persisted, so a stop-flush + exit handler don't
+   * double-count (persistUsage accumulates prior+delta, so it must run at most once per run). */
+  usageFlushed?: boolean;
 }
 
 export interface BlockedEntry {
@@ -111,6 +114,12 @@ export interface OrchestratorState {
    * / nonactive / fresh poll dispatch).
    */
   resumeSessions: Map<string, string>;
+  /**
+   * One-shot warm-resume sessions rehydrated at boot from persisted {@link RunningEntry}-derived
+   * `resume` checkpoints on issues. Consumed on the FIRST post-restart dispatch of each issue (so the
+   * task resumes its agent session instead of cold-restarting), then removed. Empty in steady state.
+   */
+  restartResumes: Map<string, string>;
   /** Live plan runs (the read-only "Plan" track), keyed by issue id. Shares the concurrency budget. */
   planRuns: Map<string, PlanRunEntry>;
   /** Live ordering runs (the Sequence track), keyed by run id. Shares the concurrency budget. */
@@ -132,6 +141,7 @@ export function createState(): OrchestratorState {
     blocked: new Map(),
     retryAttempts: new Map(),
     resumeSessions: new Map(),
+    restartResumes: new Map(),
     planRuns: new Map(),
     orderRuns: new Map(),
     pendingAsks: new Map(),

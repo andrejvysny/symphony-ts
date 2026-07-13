@@ -159,6 +159,8 @@ export class FileTracker
       // The stored plan is zod-validated against the same shape as IssuePlan; its optional fields infer
       // as `T | undefined` (vs IssuePlan's `T`), so cast at this boundary rather than re-map every field.
       ...(s.plan !== undefined ? { plan: s.plan as IssuePlan } : {}),
+      ...(s.held !== undefined ? { held: s.held } : {}),
+      ...(s.resume !== undefined ? { resume: s.resume } : {}),
     };
   }
 
@@ -269,6 +271,16 @@ export class FileTracker
       // Usage is an orchestrator-written metadata field, not an operator edit — persist it
       // silently (no activity entry) to avoid flooding the history on every worker exit.
       if (patch.usage !== undefined) next.usage = patch.usage;
+      // Hold is orchestrator-written dispatch metadata — persist silently (no activity). null clears.
+      if (patch.held !== undefined) {
+        if (patch.held === null) delete next.held;
+        else next.held = patch.held;
+      }
+      // Resume checkpoint is orchestrator-written run metadata — persist silently. null clears.
+      if (patch.resume !== undefined) {
+        if (patch.resume === null) delete next.resume;
+        else next.resume = patch.resume;
+      }
       // rank/blockedBy are Sequence-written dispatch metadata — persist silently (no activity spam
       // across a sequenced batch). null rank clears back to unranked.
       if (patch.rank !== undefined) {

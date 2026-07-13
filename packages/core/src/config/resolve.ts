@@ -29,6 +29,16 @@ function expandPath(value: string, baseDir: string): string {
   return path.resolve(baseDir, p);
 }
 
+/** Resolve `$VAR` indirection in each env-map value; drop keys whose `$VAR` is unset. */
+function resolveEnvMap(env: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    const r = resolveVar(v);
+    if (r !== undefined) out[k] = r;
+  }
+  return out;
+}
+
 /**
  * Pre-parse normalization: lets legacy Elixir WORKFLOW.md files (which use a
  * `codex:` block and no `agent:` block) keep working by mapping codex timeouts
@@ -88,5 +98,22 @@ export function resolveConfig(parsed: ParsedConfig, workflowDir: string): Sympho
   const logsRootBase = rawLogsRoot ?? path.join(os.tmpdir(), 'symphony_logs');
   const logs_root = expandPath(logsRootBase, workflowDir);
 
-  return { ...parsed, tracker, workspace: resolvedWorkspace, logs_root };
+  // agent.config_dir (CLAUDE_CONFIG_DIR): expand `$VAR`/`~`, store absolute; resolve env-map `$VAR`s.
+  const agent = { ...parsed.agent };
+  const agentConfigDir = resolveVar(agent.config_dir);
+  if (agentConfigDir !== undefined) agent.config_dir = expandPath(agentConfigDir, workflowDir);
+  else if (agent.config_dir !== undefined) delete agent.config_dir;
+  if (agent.env !== undefined) agent.env = resolveEnvMap(agent.env);
+
+  // Per-project account overrides: same expansion for each registered project's config_dir/env.
+  const projects = parsed.projects.map((p) => {
+    const next = { ...p };
+    const cd = resolveVar(next.config_dir);
+    if (cd !== undefined) next.config_dir = expandPath(cd, workflowDir);
+    else if (next.config_dir !== undefined) delete next.config_dir;
+    if (next.env !== undefined) next.env = resolveEnvMap(next.env);
+    return next;
+  });
+
+  return { ...parsed, tracker, agent, projects, workspace: resolvedWorkspace, logs_root };
 }

@@ -1,8 +1,10 @@
 export type {
   AgentEffort,
   Blocker,
+  Hold,
   IssueUsage,
   NormalizedIssue,
+  ResumeCheckpoint,
   IssueStateRef,
   PlanStatus,
   PlanQuestion,

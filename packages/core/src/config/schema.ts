@@ -50,6 +50,15 @@ export const projectEntrySchema = z
     repo: z.string(),
     /** Issue id prefix (e.g. "SYM" → SYM-1); seeds the project's meta.json on creation. */
     identifier: z.string().optional(),
+    /**
+     * Per-project Claude account: sets `CLAUDE_CONFIG_DIR` for this project's agent runs (selecting
+     * which local Claude login/subscription/settings dir it uses, e.g. `~/.claude-personal`).
+     * Overrides the global `agent.config_dir`. Note: this is NOT `agent.command` — a `claude-personal`
+     * shell alias cannot be spawned; the account is selected by the env var.
+     */
+    config_dir: z.string().optional(),
+    /** Per-project extra environment for the agent process (overrides `agent.env` per key). */
+    env: z.record(z.string(), z.string()).optional(),
   })
   .strict();
 
@@ -148,6 +157,19 @@ export const agentSchema = z
     idle_timeout_ms: z.number().int().nonnegative().default(300_000),
     /** CLI backends: override the binary/base command. */
     command: z.string().optional(),
+    /**
+     * Global default Claude config dir → `CLAUDE_CONFIG_DIR` for every agent run (SDK + CLI), selecting
+     * which local Claude login/subscription the agent authenticates as. A project's `config_dir`
+     * overrides it. Selecting an account via the config dir (not a shell alias / different binary) is
+     * the supported, backend-agnostic lever.
+     */
+    config_dir: z.string().optional(),
+    /**
+     * Global default extra environment injected into the agent process (SDK subprocess + CLI child).
+     * A project's `env` overrides per key. Useful for token-based auth (e.g. `CLAUDE_CODE_OAUTH_TOKEN`)
+     * as a fallback when a shared macOS Keychain makes `config_dir` alone insufficient.
+     */
+    env: z.record(z.string(), z.string()).optional(),
     /** CLI backends: supervise the agent under a tmux session (attach + raw log file). */
     tmux: z.boolean().default(false),
     /**

@@ -46,6 +46,13 @@ export interface RunOptions {
   mcpConfig?: McpConfig;
   /** Which Claude settings layers to inherit (SDK `settingSources`). Default `['project','local']`. */
   settingSources?: SettingSource[];
+  /**
+   * Extra environment injected into the agent process, on TOP of the inherited `process.env` (e.g.
+   * `CLAUDE_CONFIG_DIR` to select a Claude account). SDK: merged into `options.env` after spreading
+   * `process.env` (the SDK replaces the subprocess env wholesale). CLI: merged into the spawn env,
+   * incl. the tmux path. Omit/empty for the default account.
+   */
+  env?: Record<string, string>;
   /** CLI: pass `--strict-mcp-config` so only `mcpConfig` servers load (default true → hermetic). */
   strictMcpConfig?: boolean;
   /** Stream partial-message deltas (live text) where the build supports it. Default false. */

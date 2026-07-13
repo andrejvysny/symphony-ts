@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  acquireInstanceLock,
   buildBackend,
   buildDashboardSource,
   buildMcpConfig,
@@ -10,6 +11,7 @@ import {
   buildWorkspaceManager,
   hasActiveProject,
   createLogger,
+  type InstanceLock,
   type Logger,
   loadConfig,
   Orchestrator,
@@ -157,6 +159,18 @@ async function runOrchestrator(args: Args): Promise<void> {
     `loaded workflow ${workflowPath(args)}`,
   );
 
+  // Single-writer guard: refuse to start a second orchestrator against the same file store, which
+  // would double-dispatch tickets (the dispatch claim lock is in-memory only). Released on shutdown.
+  let lock: InstanceLock | undefined;
+  if (config.tracker.kind === 'file' && config.tracker.data_root) {
+    try {
+      lock = await acquireInstanceLock(config.tracker.data_root);
+    } catch (e) {
+      logger.error({}, (e as Error).message);
+      process.exit(1);
+    }
+  }
+
   const tracker = buildTracker(config);
   const backend = buildBackend(config);
   const workspaceManager = buildWorkspaceManager(config);
@@ -229,6 +243,7 @@ async function runOrchestrator(args: Args): Promise<void> {
     if (dashboard) await dashboard.close();
     if (bridge) await bridge.close();
     await orchestrator.stop();
+    if (lock) await lock.release();
     process.exit(0);
   };
   process.on('SIGINT', () => void shutdown());

@@ -161,6 +161,10 @@ export function createDashboardServer(source: DashboardSource): FastifyInstance 
         name: b.name,
         identifier: b.identifier,
         repo: b.repo,
+        ...(typeof b.config_dir === 'string' && b.config_dir.trim()
+          ? { config_dir: b.config_dir.trim() }
+          : {}),
+        ...(b.env && typeof b.env === 'object' ? { env: b.env } : {}),
       });
       return reply.code(201).send(created);
     } catch (e) {
@@ -204,6 +208,9 @@ export function createDashboardServer(source: DashboardSource): FastifyInstance 
       const input: UpdateProjectInput = {};
       if (typeof b.name === 'string' && b.name.trim()) input.name = b.name.trim();
       if (typeof b.repo === 'string' && b.repo.trim()) input.repo = b.repo.trim();
+      // config_dir: a string (incl. '' to clear the per-project account) is a valid edit.
+      if (typeof b.config_dir === 'string') input.config_dir = b.config_dir.trim();
+      if (b.env && typeof b.env === 'object') input.env = b.env;
       if (Object.keys(input).length === 0) {
         return reply.code(400).send({ error: { code: 'empty_patch' } });
       }

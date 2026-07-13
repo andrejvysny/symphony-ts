@@ -126,6 +126,14 @@ export class MemoryTracker
       else issue.effort = patch.effort;
     }
     if (patch.usage !== undefined) issue.usage = patch.usage;
+    if (patch.held !== undefined) {
+      if (patch.held === null) delete issue.held;
+      else issue.held = patch.held;
+    }
+    if (patch.resume !== undefined) {
+      if (patch.resume === null) delete issue.resume;
+      else issue.resume = patch.resume;
+    }
     if (patch.rank !== undefined) {
       if (patch.rank === null) delete issue.rank;
       else issue.rank = patch.rank;

@@ -53,6 +53,19 @@ const usageSchema = z.object({
   updatedAt: z.string(),
 });
 
+// ---- durable dispatch-hold marker (see @symphony/shared Hold) ----
+const holdSchema = z.object({
+  kind: z.enum(['paused', 'blocked']),
+  reason: z.string(),
+  at: z.string(),
+});
+
+// ---- warm-resume checkpoint (see @symphony/shared ResumeCheckpoint) ----
+const resumeSchema = z.object({
+  sessionId: z.string(),
+  continuations: z.number().int().nonnegative(),
+});
+
 // ---- plan-mode artifact (see @symphony/shared IssuePlan) ----
 const planQuestionOptionSchema = z.object({
   label: z.string(),
@@ -124,6 +137,10 @@ const storedIssueSchema = z.object({
   usage: usageSchema.optional(),
   /** Plan-mode artifact (generated plan + Q&A + comments); absent until a plan run starts. */
   plan: planSchema.optional(),
+  /** Durable dispatch-hold marker (operator terminate+hold / auto-block); absent when not held. */
+  held: holdSchema.optional(),
+  /** Warm-resume checkpoint for an interrupted mid-flight task; absent when none parked. */
+  resume: resumeSchema.optional(),
 });
 export type StoredIssue = z.infer<typeof storedIssueSchema>;
 

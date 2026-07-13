@@ -14,6 +14,7 @@ export {
   getClaudeUsageLimits,
   fetchClaudeUsageLimits,
   readClaudeOAuthToken,
+  makeClaudeOAuthReader,
   type ClaudeUsageLimits,
   type UsageWindow,
   type CredentialReader,

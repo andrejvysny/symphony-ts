@@ -114,6 +114,10 @@ export class ClaudeCodeSdkBackend implements CodingAgentBackend {
     if (opts.effort !== undefined) options.effort = opts.effort;
     if (opts.thinking !== undefined)
       options.thinking = opts.thinking === 'adaptive' ? { type: 'adaptive' } : { type: 'disabled' };
+    // Extra env (e.g. CLAUDE_CONFIG_DIR to select a Claude account). The SDK REPLACES the subprocess
+    // env when `env` is set, so spread process.env first — otherwise PATH/HOME are lost.
+    if (opts.env !== undefined && Object.keys(opts.env).length > 0)
+      options.env = { ...(process.env as Record<string, string>), ...opts.env };
 
     let sessionId: string | undefined;
     let result: RunResult | undefined;

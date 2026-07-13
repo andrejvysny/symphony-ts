@@ -1,11 +1,13 @@
 import type {
   AgentEffort,
   Blocker,
+  Hold,
   IssuePlan,
   IssueStateRef,
   IssueUsage,
   NormalizedIssue,
   OrderRun,
+  ResumeCheckpoint,
 } from '@symphony/shared';
 
 /**
@@ -121,6 +123,10 @@ export interface IssuePatch {
   effort?: AgentEffort | null;
   /** Cumulative token/cost usage written by the orchestrator on worker exit. */
   usage?: IssueUsage;
+  /** Durable dispatch-hold marker; null clears the hold. Orchestrator-written. */
+  held?: Hold | null;
+  /** Warm-resume checkpoint; null clears it. Orchestrator-written. */
+  resume?: ResumeCheckpoint | null;
 }
 
 export interface UploadInput {

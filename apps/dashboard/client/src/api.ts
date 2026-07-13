@@ -327,6 +327,8 @@ export interface ProjectDTO {
   repo_path: string | null;
   registered: boolean;
   active: boolean;
+  /** Per-project Claude account (CLAUDE_CONFIG_DIR); null → inherits the global default. */
+  config_dir: string | null;
 }
 export interface ProjectsDTO {
   projects: ProjectDTO[];
@@ -401,13 +403,16 @@ export const api = {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ projectId }),
     }).then((r) => jsonOrThrow<{ switched: boolean }>(r)),
-  createProject: (input: { name: string; identifier: string; repo: string }) =>
+  createProject: (input: { name: string; identifier: string; repo: string; config_dir?: string }) =>
     fetch('/api/v1/projects', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(input),
     }).then((r) => jsonOrThrow<ProjectDTO>(r)),
-  updateProject: (projectId: string, patch: { name?: string; repo?: string }) =>
+  updateProject: (
+    projectId: string,
+    patch: { name?: string; repo?: string; config_dir?: string },
+  ) =>
     fetch(`/api/v1/projects/${encodeURIComponent(projectId)}`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },

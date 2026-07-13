@@ -69,11 +69,11 @@ function extractAccessToken(raw: string): string | null {
   }
 }
 
-/** Read `~/.claude/.credentials.json` (preferred — no Keychain prompt). */
-async function readCredentialsFile(): Promise<string | null> {
+/** Read `<configDir>/.credentials.json` (default `~/.claude`) — preferred, no Keychain prompt. */
+async function readCredentialsFile(configDir?: string): Promise<string | null> {
   try {
-    const file = path.join(os.homedir(), '.claude', '.credentials.json');
-    return extractAccessToken(await readFile(file, 'utf8'));
+    const dir = configDir ?? path.join(os.homedir(), '.claude');
+    return extractAccessToken(await readFile(path.join(dir, '.credentials.json'), 'utf8'));
   } catch {
     return null;
   }
@@ -100,6 +100,15 @@ async function readKeychainToken(): Promise<string | null> {
  */
 export const readClaudeOAuthToken: CredentialReader = async () =>
   (await readCredentialsFile()) ?? (await readKeychainToken());
+
+/**
+ * Build a credential reader for a specific Claude config dir (`CLAUDE_CONFIG_DIR`), so the usage
+ * gauge follows the active project's account. Reads `<configDir>/.credentials.json`, then falls back
+ * to the (shared) Keychain. `configDir` undefined → default `~/.claude` (== {@link readClaudeOAuthToken}).
+ */
+export function makeClaudeOAuthReader(configDir?: string): CredentialReader {
+  return async () => (await readCredentialsFile(configDir)) ?? (await readKeychainToken());
+}
 
 function parseWindow(v: unknown): UsageWindow | null {
   if (typeof v !== 'object' || v === null) return null;

@@ -3,7 +3,7 @@ import { rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { AgentEvent, ClaudeUsageLimits } from '@symphony/agent-backends';
-import { getClaudeUsageLimits } from '@symphony/agent-backends';
+import { getClaudeUsageLimits, makeClaudeOAuthReader } from '@symphony/agent-backends';
 import type {
   AgentEffort,
   IssuePlan,
@@ -24,6 +24,7 @@ import {
   type IssuePatch,
   type LabelInfo,
 } from '@symphony/tracker';
+import { resolveAgentEnv } from './config/agent-env.js';
 import type { ProjectEntry } from './config/schema.js';
 import type { WorkflowStore } from './workflow/store.js';
 import { sanitizeIdentifier } from './workspace/path-safety.js';
@@ -164,6 +165,8 @@ export interface ProjectDTO {
   registered: boolean;
   /** Currently the active project. */
   active: boolean;
+  /** Per-project Claude account (CLAUDE_CONFIG_DIR); null when it inherits the global default. */
+  config_dir: string | null;
 }
 
 export interface ProjectsDTO {
@@ -175,6 +178,10 @@ export interface CreateProjectInput {
   name: string;
   identifier: string;
   repo: string;
+  /** Per-project Claude account: CLAUDE_CONFIG_DIR (e.g. ~/.claude-personal). */
+  config_dir?: string;
+  /** Advanced escape hatch: extra agent env (tokens, etc.). Usually set via WORKFLOW.md. */
+  env?: Record<string, string>;
 }
 
 /** Operator edits to a registered project from the manage-projects modal. */
@@ -183,6 +190,10 @@ export interface UpdateProjectInput {
   name?: string;
   /** Re-point the git repo folder; re-inits the workspace when the project is active. */
   repo?: string;
+  /** Set the per-project Claude account (CLAUDE_CONFIG_DIR); '' clears it (inherit the global default). */
+  config_dir?: string;
+  /** Advanced: replace the per-project agent env; empty object clears it. */
+  env?: Record<string, string>;
 }
 
 /** Runtime preferences exposed by the settings screen (curated subset of the config). */
@@ -372,7 +383,16 @@ export function buildDashboardSource(
   store?: WorkflowStore,
   opts: DashboardSourceOptions = {},
 ): DashboardSource {
-  const fetchUsageLimits = opts.fetchUsageLimits ?? getClaudeUsageLimits;
+  // Default gauge follows the ACTIVE project's account: read the OAuth token from its CLAUDE_CONFIG_DIR
+  // (falls back to ~/.claude when none is configured) so per-project accounts show the right usage.
+  const fetchUsageLimits =
+    opts.fetchUsageLimits ??
+    (() =>
+      getClaudeUsageLimits({
+        readToken: makeClaudeOAuthReader(
+          resolveAgentEnv(orchestrator.currentConfig())['CLAUDE_CONFIG_DIR'],
+        ),
+      }));
   let usageLimitsCache: { at: number; value: ClaudeUsageLimits } | null = null;
 
   function statusOf(id: string, snap: OrchestratorSnapshot): IssueStatus {
@@ -463,6 +483,7 @@ export function buildDashboardSource(
           repo_path: expandHome(p.repo),
           registered: true,
           active: p.project_id === active,
+          config_dir: p.config_dir ?? null,
         });
       }
       // Surface any scaffolded-but-unregistered project dirs under the file store's data_root.
@@ -477,6 +498,7 @@ export function buildDashboardSource(
             repo_path: null,
             registered: false,
             active: key === active,
+            config_dir: null,
           });
         }
       }
@@ -489,6 +511,7 @@ export function buildDashboardSource(
           repo_path: expandHome(cfg.workspace.repo),
           registered: false,
           active: true,
+          config_dir: cfg.agent.config_dir ?? null,
         });
       }
       return { projects: [...byId.values()], active_project_id: active };
@@ -532,6 +555,8 @@ export function buildDashboardSource(
         project_id: key,
         repo: input.repo,
         identifier: input.identifier,
+        ...(input.config_dir ? { config_dir: input.config_dir } : {}),
+        ...(input.env && Object.keys(input.env).length > 0 ? { env: input.env } : {}),
       };
       const mutate = (raw: Record<string, unknown>): void => {
         const list = Array.isArray(raw['projects']) ? (raw['projects'] as unknown[]) : [];
@@ -568,6 +593,7 @@ export function buildDashboardSource(
         repo_path: expandHome(input.repo),
         registered: true,
         active: false,
+        config_dir: input.config_dir ?? null,
       };
     },
 
@@ -586,6 +612,15 @@ export function buildDashboardSource(
           if (p['project_id'] !== projectId) continue;
           if (input.name !== undefined) p['name'] = input.name;
           if (input.repo !== undefined) p['repo'] = input.repo;
+          // config_dir: '' clears (inherit global); a value sets the per-project account.
+          if (input.config_dir !== undefined) {
+            if (input.config_dir === '') delete p['config_dir'];
+            else p['config_dir'] = input.config_dir;
+          }
+          if (input.env !== undefined) {
+            if (Object.keys(input.env).length === 0) delete p['env'];
+            else p['env'] = input.env;
+          }
         }
         raw['projects'] = list;
         // Re-pointing the ACTIVE project must also move the live workspace.repo so the switch re-inits there.
@@ -603,6 +638,12 @@ export function buildDashboardSource(
         orchestrator.applyConfig(snap.config);
       }
       const repo = input.repo ?? entry.repo;
+      const nextConfigDir =
+        input.config_dir !== undefined
+          ? input.config_dir === ''
+            ? null
+            : input.config_dir
+          : (entry.config_dir ?? null);
       return {
         project_id: projectId,
         name: input.name ?? entry.name,
@@ -611,6 +652,7 @@ export function buildDashboardSource(
         repo_path: expandHome(repo),
         registered: true,
         active: projectId === active,
+        config_dir: nextConfigDir,
       };
     },
 

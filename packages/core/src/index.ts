@@ -28,6 +28,7 @@ export {
   normalizeRawConfig,
   type SymphonyConfig,
 } from './config/resolve.js';
+export { resolveAgentEnv } from './config/agent-env.js';
 export { dispatchPreflight, type PreflightResult } from './config/validate.js';
 export { loadConfig, type LoadedConfig } from './config/load.js';
 export { WORKFLOW_TEMPLATE } from './config/workflow-template.js';
@@ -97,6 +98,7 @@ export {
 
 // tracker bridge (CLI agents → orchestrator single-writer)
 export { startTrackerBridge, type TrackerBridge } from './tracker-bridge.js';
+export { acquireInstanceLock, type InstanceLock } from './lock.js';
 
 // dashboard source
 export {

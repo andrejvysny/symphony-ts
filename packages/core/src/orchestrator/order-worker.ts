@@ -8,6 +8,7 @@ import type {
   RunResult,
 } from '@symphony/agent-backends';
 import type { ErrorCategory, NormalizedIssue } from '@symphony/shared';
+import { resolveAgentEnv } from '../config/agent-env.js';
 import type { SymphonyConfig } from '../config/resolve.js';
 import { DEFAULT_ORDER_SYSTEM_PROMPT } from '../prompt/order-prompt.js';
 import { assertCwdIsWorkspace } from '../workspace/path-safety.js';
@@ -117,6 +118,8 @@ export async function runOrderWorker(
     runOpts.thinking = config.order.thinking;
     if (config.agent.max_budget_usd !== undefined)
       runOpts.maxBudgetUsd = config.agent.max_budget_usd;
+    const agentEnv = resolveAgentEnv(config);
+    if (Object.keys(agentEnv).length > 0) runOpts.env = agentEnv;
     if (ctx.resumeSessionId !== undefined) runOpts.resumeSessionId = ctx.resumeSessionId;
 
     let result: RunResult | undefined;

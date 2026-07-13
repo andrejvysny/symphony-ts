@@ -67,7 +67,8 @@ export async function* runAgentDef(
   const args = def.buildArgs(opts, def.promptViaStdin, detectedCapabilities(def.binary));
   const child = spawn(def.binary, args, {
     cwd: opts.cwd,
-    env: { ...process.env, ...(def.env?.(opts) ?? {}) },
+    // `opts.env` (e.g. CLAUDE_CONFIG_DIR account selection) layers last so it wins over the agent def.
+    env: { ...process.env, ...(def.env?.(opts) ?? {}), ...(opts.env ?? {}) },
     stdio: [def.promptViaStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
 
@@ -222,7 +223,13 @@ async function* runViaTmux(
     await writeFile(promptFile, stdinPayload(def, opts));
     inner += ` < ${shQuote(promptFile)}`;
   }
-  const wrapped = `set -o pipefail; { ${inner} ; } 2> ${shQuote(errLog)} | tee ${shQuote(runLog)}; echo $? > ${shQuote(exitFile)}`;
+  // Inject per-run env (agent-def env + opts.env, e.g. CLAUDE_CONFIG_DIR) as exports — the tmux path
+  // spawns via `execFile('tmux', …)` which doesn't apply the def.env hook the direct-spawn path does.
+  const envEntries = { ...(def.env?.(opts) ?? {}), ...(opts.env ?? {}) };
+  const envPrefix = Object.entries(envEntries)
+    .map(([k, v]) => `export ${k}=${shQuote(v)}; `)
+    .join('');
+  const wrapped = `set -o pipefail; ${envPrefix}{ ${inner} ; } 2> ${shQuote(errLog)} | tee ${shQuote(runLog)}; echo $? > ${shQuote(exitFile)}`;
   await tmux.newSession(sessionName, opts.cwd, `bash -lc ${shQuote(wrapped)}`);
 
   const pid = await tmux.panePid(sessionName);

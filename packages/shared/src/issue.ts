@@ -25,6 +25,35 @@ export interface IssueUsage {
   updatedAt: string;
 }
 
+/**
+ * Durable "held back from dispatch" marker on an issue. Set when an operator terminates+holds a
+ * running task (`kind:'paused'`) or when the orchestrator blocks a task for operator input after a
+ * non-retryable failure, retry-cap, continuation-cap, or blocking tool (`kind:'blocked'`). Persisted
+ * on the issue so the hold survives an orchestrator restart — the in-memory `paused`/`blocked` maps
+ * do not. Cleared on operator resume/unblock or when the issue leaves an active state.
+ */
+export interface Hold {
+  /** `paused` = operator terminate+hold; `blocked` = auto-blocked for operator input. */
+  kind: 'paused' | 'blocked';
+  /** Operator-facing reason. */
+  reason: string;
+  /** ISO timestamp when the hold was applied. */
+  at: string;
+}
+
+/**
+ * A resumable-run checkpoint persisted on an issue so an interrupted, mid-flight task can resume
+ * WARM after an orchestrator restart (the in-memory `resumeSessions`/continuation counters are lost
+ * on restart). Written when the task is parked between turns with a live agent session; consumed
+ * once on the next boot; cleared when a run (re)starts or the issue goes terminal.
+ */
+export interface ResumeCheckpoint {
+  /** Agent session id to resume from. */
+  sessionId: string;
+  /** Consecutive continuation count so far, so the continuation cap is honored across the restart. */
+  continuations: number;
+}
+
 /** Lifecycle of an issue's plan-mode artifact (read-only planning run + operator review). */
 export type PlanStatus = 'planning' | 'awaiting_input' | 'ready' | 'approved' | 'failed';
 
@@ -201,6 +230,10 @@ export interface NormalizedIssue {
   usage?: IssueUsage;
   /** Plan-mode artifact (generated plan + Q&A + comments); omitted until a plan run starts. */
   plan?: IssuePlan;
+  /** Durable dispatch-hold marker (operator terminate+hold / auto-block); omitted when not held. */
+  held?: Hold;
+  /** Warm-resume checkpoint for an interrupted mid-flight task; omitted when none is parked. */
+  resume?: ResumeCheckpoint;
 }
 
 /** Minimal issue identity returned by state-refresh reads. */

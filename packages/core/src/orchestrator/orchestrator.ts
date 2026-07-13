@@ -16,6 +16,7 @@ import {
 import type {
   Blocker,
   ErrorCategory,
+  Hold,
   IssuePlan,
   IssueUsage,
   NormalizedIssue,
@@ -25,6 +26,7 @@ import type {
   PlanComment,
   PlanQuestion,
   PlanTextAnchor,
+  ResumeCheckpoint,
 } from '@symphony/shared';
 import {
   type Tracker,
@@ -196,8 +198,112 @@ export class Orchestrator {
     this.running = true;
     void this.enqueue(() => this.startupCleanup())
       .then(() => this.enqueue(() => this.migrateDroppedStates()))
+      .then(() => this.enqueue(() => this.rehydratePersistedRunState()))
+      .then(() => this.enqueue(() => this.reconcileInterruptedRuns()))
       .then(() => this.detectAgentBinary())
       .finally(() => this.scheduleTick(0));
+  }
+
+  /**
+   * Rebuild in-memory run state from what's persisted on issues, so a fresh process picks up where
+   * the last one left off. (a) Holds: rebuild `paused`/`blocked` from the `held` marker — the gate
+   * reads `issue.held` directly, but this keeps dashboard counts accurate and lets `unblock`/`resume`
+   * find their entry. (b) Warm resume: seed the one-shot `restartResumes` + continuation count from an
+   * active task's `resume` checkpoint so its next dispatch continues the agent session. Runs once at
+   * startup + on project switch.
+   */
+  private async rehydratePersistedRunState(): Promise<void> {
+    const tracker = this.tracker;
+    if (!supportsBoard(tracker)) return;
+    const active = new Set(this.config.tracker.active_states);
+    try {
+      for (const issue of await tracker.fetchAllIssues()) {
+        // Holds: rebuild the paused/blocked maps so the dashboard reflects held tickets after restart.
+        if (issue.held !== undefined) {
+          if (issue.held.kind === 'paused') {
+            this.paused.add(issue.id);
+          } else {
+            this.state.blocked.set(issue.id, {
+              issue,
+              identifier: issue.identifier,
+              reason: issue.held.reason,
+              blockedAt: this.now(),
+            });
+            this.state.claimed.add(issue.id);
+          }
+        }
+        // Warm resume: seed the one-shot restart-resume + continuation count for an active,
+        // NON-held task that was parked mid-flight, so its next poll dispatch resumes the session.
+        if (issue.resume !== undefined && issue.held === undefined && active.has(issue.state)) {
+          this.state.restartResumes.set(issue.id, issue.resume.sessionId);
+          if (issue.resume.continuations > 0)
+            this.state.continuations.set(issue.id, issue.resume.continuations);
+        }
+      }
+    } catch (e) {
+      this.logger.warn({ error: String(e) }, 'run-state rehydration failed; continuing');
+    }
+  }
+
+  /**
+   * Reconcile plan/order runs that were mid-flight when the process last stopped. In-memory
+   * `planRuns`/`orderRuns` start empty on boot and are never rehydrated, so a run persisted in a
+   * still-generating status (`planning`/`ordering`) has no live worker and would otherwise show a
+   * permanently "spinning" card. Resolve each: `ready` when a plan/proposal was already produced,
+   * else `failed` with an operator-facing note (re-run to continue). `awaiting_input` is left alone —
+   * its persisted question is still answerable (pause-mode resumes; live-mode re-dispatches cold).
+   * Runs once at startup (before the first poll) + on project switch.
+   */
+  private async reconcileInterruptedRuns(): Promise<void> {
+    const tracker = this.tracker;
+    if (supportsPlanStore(tracker) && supportsBoard(tracker)) {
+      try {
+        for (const issue of await tracker.fetchAllIssues()) {
+          if (issue.plan?.status !== 'planning' || this.state.planRuns.has(issue.id)) continue;
+          await this.persistPlan(issue.id, (p) => {
+            const base = this.clearedPlan(p);
+            if (p?.markdown) return { ...base, status: 'ready', pendingAsk: null };
+            return {
+              ...base,
+              status: 'failed',
+              pendingAsk: null,
+              error: 'planning interrupted by restart — re-run to continue',
+            };
+          });
+          this.logger.info(
+            { issue_id: issue.id, issue_identifier: issue.identifier },
+            'reconciled interrupted plan run',
+          );
+        }
+      } catch (e) {
+        this.logger.warn({ error: String(e) }, 'plan-run reconciliation failed; continuing');
+      }
+    }
+    if (supportsOrderStore(tracker)) {
+      try {
+        for (const run of await tracker.listOrders()) {
+          if (run.status !== 'ordering' || this.state.orderRuns.has(run.runId)) continue;
+          await this.persistOrder(run.runId, (p) => {
+            const base = this.requireOrder(run.runId, p);
+            if (p?.proposal) {
+              const next = { ...base, status: 'ready' as const, pendingAsk: null };
+              delete next.error;
+              delete next.errorCategory;
+              return next;
+            }
+            return {
+              ...base,
+              status: 'failed',
+              pendingAsk: null,
+              error: 'ordering interrupted by restart — re-run to continue',
+            };
+          });
+          this.logger.info({ run_id: run.runId }, 'reconciled interrupted order run');
+        }
+      } catch (e) {
+        this.logger.warn({ error: String(e) }, 'order-run reconciliation failed; continuing');
+      }
+    }
   }
 
   /** Detect the configured agent binary once at startup (PATH + capability probe). */
@@ -289,6 +395,13 @@ export class Orchestrator {
     for (const entry of this.state.planRuns.values()) entry.run.abort.abort();
     for (const entry of this.state.orderRuns.values()) entry.run.abort.abort();
     this.rejectAllPendingAsks('orchestrator stopping');
+    // Persist the final in-flight token usage before draining. The aborted workers' exit handlers are
+    // enqueued asynchronously and typically land AFTER this drain (then the CLI calls process.exit),
+    // so their persistUsage never runs — flush here. Idempotent via `usageFlushed`, so if an exit
+    // handler does run it won't double-count.
+    for (const entry of this.state.running.values()) await this.persistUsage(entry, this.logger);
+    for (const entry of this.state.planRuns.values())
+      await this.persistUsage(entry.run, this.logger);
     await this.queue.catch(() => undefined);
   }
 
@@ -315,6 +428,7 @@ export class Orchestrator {
   async terminate(issueId: string): Promise<{ terminated: boolean }> {
     return this.enqueue(async () => {
       this.paused.add(issueId);
+      await this.markHeld(issueId, 'paused', 'operator terminated');
       const retry = this.state.retryAttempts.get(issueId);
       if (retry) {
         clearTimeout(retry.timer);
@@ -348,6 +462,8 @@ export class Orchestrator {
   /** Allow a previously-terminated issue to be dispatched again. */
   resume(issueId: string): void {
     this.paused.delete(issueId);
+    // Clear the durable hold too (serialized through the queue) so the next poll can re-dispatch.
+    void this.enqueue(() => this.clearHeld(issueId));
   }
 
   /**
@@ -363,6 +479,7 @@ export class Orchestrator {
       this.state.blocked.delete(issueId);
       this.state.claimed.delete(issueId);
       this.state.continuations.delete(issueId);
+      await this.clearHeld(issueId);
       this.logger.info(
         { issue_id: issueId, issue_identifier: entry.identifier },
         'operator unblock requested; eligible for re-dispatch',
@@ -1443,6 +1560,7 @@ export class Orchestrator {
       this.state.completed.clear();
       this.state.continuations.clear();
       this.state.resumeSessions.clear();
+      this.state.restartResumes.clear();
       this.state.blocked.clear();
       this.stopIntents.clear();
       this.paused.clear();
@@ -1463,6 +1581,8 @@ export class Orchestrator {
       this.config = next;
       await this.startupCleanup();
       await this.migrateDroppedStates();
+      await this.rehydratePersistedRunState();
+      await this.reconcileInterruptedRuns();
       this.logger.info(
         { project_id: next.tracker.project_id, repo: next.workspace.repo },
         'switched active project',
@@ -1689,6 +1809,9 @@ export class Orchestrator {
     if (this.state.claimed.has(issue.id)) return false;
     if (this.state.blocked.has(issue.id)) return false;
     if (this.paused.has(issue.id)) return false;
+    // Durable hold backstop: the paused/blocked maps above are in-memory only (lost on restart);
+    // the persisted `held` marker gates dispatch even for a fresh process that never held the ticket.
+    if (issue.held !== undefined) return false;
     if (this.runningCountForState(issue.state) >= this.maxForState(issue.state)) return false;
     // Sequencing dependency gate: skip a ticket whose blockers are not all terminal. Independent
     // ready tickets later in the sort still dispatch (the loop continues, not breaks). `blockedBy`
@@ -1739,6 +1862,9 @@ export class Orchestrator {
    * 4th (and only metadata) tracker write-spot (see CLAUDE.md Invariants).
    */
   private async persistUsage(entry: RunningEntry, log: Logger): Promise<void> {
+    // Accumulates prior+delta, so it must run at most once per run — a stop-flush and the worker's
+    // exit handler can both reach here; the flag makes the second call a no-op (no double-count).
+    if (entry.usageFlushed) return;
     const t = entry.tokens;
     if (t.inputTokens === 0 && t.outputTokens === 0 && t.totalTokens === 0 && t.costUsd === 0)
       return;
@@ -1755,6 +1881,7 @@ export class Orchestrator {
     };
     // Carry forward in-memory so a continuation re-dispatch of this same issue object accumulates.
     entry.issue.usage = usage;
+    entry.usageFlushed = true;
     try {
       await tracker.updateIssue(entry.issue.id, { usage });
     } catch (e: unknown) {
@@ -1767,13 +1894,23 @@ export class Orchestrator {
     this.state.running.set(issue.id, entry);
     this.state.claimed.add(issue.id);
     this.state.retryAttempts.delete(issue.id);
+    // A one-shot warm resume rehydrated at boot (persisted `resume` checkpoint): consume it here so a
+    // FRESH poll dispatch (attempt 0) after a restart continues the agent's session + continuation
+    // count instead of cold-restarting. Only at attempt 0; only once.
+    const restartResume = attempt === 0 ? this.state.restartResumes.get(issue.id) : undefined;
+    if (restartResume) this.state.restartResumes.delete(issue.id);
     // attempt 0 == fresh poll dispatch (not a continuation/failure retry): reset the run of
-    // consecutive continuations so the cap only counts uninterrupted continuation re-dispatches.
-    if (attempt === 0) this.state.continuations.delete(issue.id);
+    // consecutive continuations so the cap only counts uninterrupted continuation re-dispatches —
+    // UNLESS this is a warm restart-resume, which preserves the rehydrated count to honor the cap.
+    if (attempt === 0 && !restartResume) this.state.continuations.delete(issue.id);
     // attempt 0 starts cold; re-dispatches (continuation / failure retry) resume the carried session.
-    if (attempt === 0) this.state.resumeSessions.delete(issue.id);
+    if (attempt === 0 && !restartResume) this.state.resumeSessions.delete(issue.id);
     if (attempt === 0) await this.markInProgressOnPickup(issue, entry);
-    const resumeSessionId = attempt > 0 ? this.state.resumeSessions.get(issue.id) : undefined;
+    // Starting a run invalidates any prior persisted resume checkpoint; a later rememberResume writes
+    // a fresh one if the task parks again with progress.
+    await this.persistResume(issue.id, null);
+    const resumeSessionId =
+      restartResume ?? (attempt > 0 ? this.state.resumeSessions.get(issue.id) : undefined);
 
     const log = this.logger.child({ issue_id: issue.id, issue_identifier: issue.identifier });
     log.info({ attempt, ...(resumeSessionId ? { resuming: true } : {}) }, 'dispatching issue');
@@ -1878,8 +2015,8 @@ export class Orchestrator {
       } else {
         // Stall = idle timeout: retryable, bounded by the cap. Carry the session so the retry
         // resumes the agent's work rather than restarting cold (idle is a transient interruption).
-        if (this.sideEffectSeen(entry)) this.rememberResume(entry);
-        this.failOrBlock(entry.issue, entry.retryAttempt + 1, {
+        if (this.sideEffectSeen(entry)) await this.rememberResume(entry);
+        await this.failOrBlock(entry.issue, entry.retryAttempt + 1, {
           error: 'stall',
           category: 'idle_timeout',
           retryable: true,
@@ -1901,6 +2038,7 @@ export class Orchestrator {
           reason: outcome.reason,
           blockedAt: this.now(),
         });
+        await this.markHeld(issueId, 'blocked', outcome.reason);
         log.warn({ reason: outcome.reason }, 'issue blocked on operator input');
         return;
       case 'completed': {
@@ -1925,12 +2063,14 @@ export class Orchestrator {
             if (cap > 0 && continuations >= cap) {
               this.state.continuations.delete(issueId);
               this.state.resumeSessions.delete(issueId);
+              const reason = 'continuation cap reached without terminal state';
               this.state.blocked.set(issueId, {
                 issue: entry.issue,
                 identifier: entry.identifier,
-                reason: 'continuation cap reached without terminal state',
+                reason,
                 blockedAt: this.now(),
               });
+              await this.markHeld(issueId, 'blocked', reason);
               log.warn(
                 { continuations, cap },
                 'continuation cap reached; blocking issue for operator input',
@@ -1941,7 +2081,7 @@ export class Orchestrator {
             this.state.completed.add(issueId);
             // The turn succeeded with work done → resume its session on the continuation re-dispatch
             // so the agent keeps its file/tool memory instead of re-deriving from the prompt.
-            this.rememberResume(entry);
+            await this.rememberResume(entry);
             this.scheduleRetry(entry.issue, 1, 'continuation');
             log.info({ continuations }, 'turn completed; continuation re-check scheduled');
             return;
@@ -1953,9 +2093,9 @@ export class Orchestrator {
         // Resume-on-failure: carry the session forward only when the failure is transient AND the
         // run did real work (a tool ran). Otherwise restart cold. failOrBlock clears it if it blocks.
         const resumable = outcome.retryable !== false && this.sideEffectSeen(entry);
-        if (resumable) this.rememberResume(entry);
+        if (resumable) await this.rememberResume(entry);
         else this.state.resumeSessions.delete(issueId);
-        this.failOrBlock(entry.issue, entry.retryAttempt + 1, {
+        await this.failOrBlock(entry.issue, entry.retryAttempt + 1, {
           error: outcome.error,
           ...(outcome.category !== undefined ? { category: outcome.category } : {}),
           ...(outcome.retryable !== undefined ? { retryable: outcome.retryable } : {}),
@@ -1966,8 +2106,29 @@ export class Orchestrator {
   }
 
   /** Persist the entry's agent session id so the next re-dispatch resumes it (no-op if unset). */
-  private rememberResume(entry: RunningEntry): void {
-    if (entry.sessionId) this.state.resumeSessions.set(entry.issue.id, entry.sessionId);
+  private async rememberResume(entry: RunningEntry): Promise<void> {
+    if (!entry.sessionId) return;
+    this.state.resumeSessions.set(entry.issue.id, entry.sessionId);
+    // Persist a warm-resume checkpoint so a restart while the task is parked between turns resumes
+    // the agent's session (and honors the continuation cap) instead of cold-restarting. Cleared at
+    // the next dispatch / terminal.
+    await this.persistResume(entry.issue.id, {
+      sessionId: entry.sessionId,
+      continuations: this.state.continuations.get(entry.issue.id) ?? 0,
+    });
+  }
+
+  /** Persist (or clear, with null) an issue's warm-resume checkpoint. Best-effort. */
+  private async persistResume(issueId: string, resume: ResumeCheckpoint | null): Promise<void> {
+    if (!supportsIssueWriter(this.tracker)) return;
+    try {
+      await this.tracker.updateIssue(issueId, { resume });
+    } catch (e) {
+      this.logger.warn(
+        { issue_id: issueId, error: String(e) },
+        'failed to persist resume checkpoint',
+      );
+    }
   }
 
   /** Whether the run did observable work this attempt (a tool ran) — gates resume-on-failure. */
@@ -1981,11 +2142,36 @@ export class Orchestrator {
    * to `blocked` for operator attention instead of retrying forever. Mirrors open-design's
    * `retryable`/`user_action` gate. `retryable === false` ⇒ permanent; `cap === 0` ⇒ unlimited.
    */
-  private failOrBlock(
+  /**
+   * Persist a durable dispatch-hold on the issue (best-effort). The in-memory `paused`/`blocked`
+   * maps are lost on restart; this marker survives so the poll never auto-re-dispatches a ticket the
+   * operator deliberately held or the orchestrator blocked. Idempotent overwrite.
+   */
+  private async markHeld(issueId: string, kind: Hold['kind'], reason: string): Promise<void> {
+    if (!supportsIssueWriter(this.tracker)) return;
+    const held: Hold = { kind, reason, at: new Date(this.now()).toISOString() };
+    try {
+      await this.tracker.updateIssue(issueId, { held });
+    } catch (e) {
+      this.logger.warn({ issue_id: issueId, error: String(e) }, 'failed to persist hold marker');
+    }
+  }
+
+  /** Clear a persisted dispatch-hold (best-effort). Safe to call when none is set. */
+  private async clearHeld(issueId: string): Promise<void> {
+    if (!supportsIssueWriter(this.tracker)) return;
+    try {
+      await this.tracker.updateIssue(issueId, { held: null });
+    } catch (e) {
+      this.logger.warn({ issue_id: issueId, error: String(e) }, 'failed to clear hold marker');
+    }
+  }
+
+  private async failOrBlock(
     issue: NormalizedIssue,
     nextAttempt: number,
     opts: { error: string; category?: ErrorCategory; retryable?: boolean },
-  ): void {
+  ): Promise<void> {
     const log = this.logger.child({ issue_id: issue.id, issue_identifier: issue.identifier });
     const cap = this.config.agent.max_failure_retries;
     const permanent = opts.retryable === false;
@@ -2005,6 +2191,7 @@ export class Orchestrator {
         reason,
         blockedAt: this.now(),
       });
+      await this.markHeld(issue.id, 'blocked', reason);
       log.warn(
         { ...(opts.category ? { category: opts.category } : {}), attempt: nextAttempt, cap },
         permanent
@@ -2149,6 +2336,8 @@ export class Orchestrator {
         this.state.blocked.delete(id);
         this.state.claimed.delete(id);
         if (ref && terminal.has(ref.state)) await this.finalizeTerminal(entry.issue, ref.state);
+        // The issue left its active/blocked state (deleted, moved, or finalized) — drop the hold.
+        else await this.clearHeld(id);
       }
     }
   }
@@ -2171,6 +2360,9 @@ export class Orchestrator {
     terminalStateName?: string,
   ): Promise<void> {
     const log = this.logger.child({ issue_id: issue.id, issue_identifier: issue.identifier });
+    // A terminal ticket is no longer a dispatch candidate — drop any stale hold / resume marker.
+    if (issue.held !== undefined) await this.clearHeld(issue.id);
+    if (issue.resume !== undefined) await this.persistResume(issue.id, null);
     let stateName = terminalStateName;
     if (stateName === undefined) {
       const refs = await this.tracker.fetchIssueStatesByIds([issue.id]).catch(() => []);

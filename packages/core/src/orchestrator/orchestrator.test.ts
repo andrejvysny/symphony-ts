@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CodingAgentBackend } from '@symphony/agent-backends';
+import type {
+  AgentEvent,
+  CodingAgentBackend,
+  RunOptions,
+  RunResult,
+} from '@symphony/agent-backends';
 import { MemoryTracker } from '@symphony/tracker';
 import { PromptBuilder } from '../prompt/builder.js';
 import {
@@ -187,6 +192,285 @@ describe('Orchestrator', () => {
 
     // Unblocking something not blocked is a no-op.
     expect(await orchestrator.unblock('b1')).toEqual({ unblocked: false });
+  });
+
+  it('A1: a blocked ticket persists a durable hold and is NOT re-dispatched after restart', async () => {
+    const backend = new MockBackend([{ status: 'blocked', reason: 'need input' }]);
+    const { orchestrator, tracker, config } = setup({
+      issues: [makeIssue({ id: 'h1', state: 'Todo' })],
+      backend,
+    });
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    // The block persisted a durable `held` marker on the issue (survives an orchestrator restart).
+    const held = (await tracker.fetchAllIssues()).find((i) => i.id === 'h1')?.held;
+    expect(held?.kind).toBe('blocked');
+    await orchestrator.stop();
+
+    // Simulate a restart: a fresh orchestrator (empty in-memory maps) over the SAME tracker state.
+    const backend2 = new MockBackend([{ status: 'success' }]);
+    const o2 = new Orchestrator({
+      tracker,
+      backend: backend2,
+      workspaceManager: new FakeWorkspaceManager(),
+      config,
+      promptBuilder: new PromptBuilder('do'),
+    });
+    o2.start();
+    await flush(o2);
+    await o2.runOnce();
+    await flush(o2);
+    // The held ticket is still in an active state but must NOT auto-re-dispatch, and the hold is
+    // rehydrated into the blocked count so the dashboard reflects it.
+    expect(backend2.calls.length).toBe(0);
+    expect(o2.snapshot().counts.blocked).toBe(1);
+    await o2.stop();
+  });
+
+  it('A1: unblock after restart clears the durable hold and re-dispatches', async () => {
+    const backend = new MockBackend([{ status: 'blocked', reason: 'need input' }]);
+    const { orchestrator, tracker, config } = setup({
+      issues: [makeIssue({ id: 'h2', state: 'Todo' })],
+      backend,
+    });
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    await orchestrator.stop();
+
+    const backend2 = new MockBackend([{ status: 'success' }]);
+    const o2 = new Orchestrator({
+      tracker,
+      backend: backend2,
+      workspaceManager: new FakeWorkspaceManager(),
+      config,
+      promptBuilder: new PromptBuilder('do'),
+    });
+    o2.start();
+    await flush(o2);
+    expect(o2.snapshot().counts.blocked).toBe(1); // rehydrated from the durable hold
+    expect(await o2.unblock('h2')).toEqual({ unblocked: true });
+    expect((await tracker.fetchAllIssues()).find((i) => i.id === 'h2')?.held).toBeUndefined();
+    await o2.runOnce();
+    await flush(o2);
+    expect(backend2.calls.length).toBe(1); // durable hold cleared → re-dispatched
+    await o2.stop();
+  });
+
+  it('A1: operator terminate persists a paused hold that survives restart', async () => {
+    const backend = new MockBackend([{ status: 'blocked', reason: 'x' }]);
+    const { orchestrator, tracker, config } = setup({
+      issues: [makeIssue({ id: 'h3', state: 'Todo' })],
+      backend,
+    });
+    // terminate() holds the ticket even when nothing is running (paused set + durable marker).
+    await orchestrator.terminate('h3');
+    await flush(orchestrator);
+    expect((await tracker.fetchAllIssues()).find((i) => i.id === 'h3')?.held?.kind).toBe('paused');
+    await orchestrator.stop();
+
+    const backend2 = new MockBackend([{ status: 'success' }]);
+    const o2 = new Orchestrator({
+      tracker,
+      backend: backend2,
+      workspaceManager: new FakeWorkspaceManager(),
+      config,
+      promptBuilder: new PromptBuilder('do'),
+    });
+    o2.start();
+    await flush(o2);
+    await o2.runOnce();
+    await flush(o2);
+    expect(backend2.calls.length).toBe(0);
+    expect(o2.snapshot().counts.paused).toBe(1);
+    // resume() clears the durable hold → next poll re-dispatches.
+    o2.resume('h3');
+    await flush(o2);
+    expect((await tracker.fetchAllIssues()).find((i) => i.id === 'h3')?.held).toBeUndefined();
+    await o2.runOnce();
+    await flush(o2);
+    expect(backend2.calls.length).toBe(1);
+    await o2.stop();
+  });
+
+  it('A2: reconciles plan/order runs stuck mid-generation on restart', async () => {
+    const { tracker, config } = setup({
+      issues: [
+        makeIssue({ id: 'p1', state: 'Backlog' }),
+        makeIssue({ id: 'p2', state: 'Backlog' }),
+      ],
+      backend: new MockBackend([{ status: 'success' }]),
+    });
+    const ts = new Date(0).toISOString();
+    // p1: still generating, no plan produced. p2: generating but a partial plan already exists.
+    await tracker.updatePlan('p1', () => ({
+      status: 'planning',
+      qa: [],
+      comments: [],
+      revision: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    }));
+    await tracker.updatePlan('p2', () => ({
+      status: 'planning',
+      markdown: '# partial',
+      qa: [],
+      comments: [],
+      revision: 1,
+      createdAt: ts,
+      updatedAt: ts,
+    }));
+    await tracker.updateOrder('ord1', () => ({
+      runId: 'ord1',
+      status: 'ordering',
+      selected: [],
+      qa: [],
+      revision: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    }));
+
+    // Fresh orchestrator over the same tracker (empty planRuns/orderRuns) → boot reconciliation.
+    const o2 = new Orchestrator({
+      tracker,
+      backend: new MockBackend([{ status: 'success' }]),
+      workspaceManager: new FakeWorkspaceManager(),
+      config,
+      promptBuilder: new PromptBuilder('do'),
+    });
+    o2.start();
+    await flush(o2);
+
+    expect((await tracker.getPlan('p1'))?.status).toBe('failed');
+    expect((await tracker.getPlan('p1'))?.error).toContain('interrupted by restart');
+    expect((await tracker.getPlan('p2'))?.status).toBe('ready'); // partial plan preserved
+    expect((await tracker.getOrder('ord1'))?.status).toBe('failed');
+    expect((await tracker.getOrder('ord1'))?.error).toContain('interrupted by restart');
+    await o2.stop();
+  });
+
+  it('B2: flushes in-flight token usage on stop', async () => {
+    // A backend that reports usage then blocks until aborted — so at stop() the run is in-flight
+    // with accumulated-but-unpersisted tokens (the exit-handler flush would otherwise be lost).
+    const backend: CodingAgentBackend = {
+      kind: 'gated-usage',
+      async *run(opts: RunOptions): AsyncGenerator<AgentEvent, RunResult, void> {
+        const at = new Date(0).toISOString();
+        yield { type: 'session_started', sessionId: 's', at };
+        yield {
+          type: 'usage',
+          inputTokens: 100,
+          outputTokens: 40,
+          totalTokens: 140,
+          absolute: true,
+          at,
+        };
+        await new Promise<void>((resolve) => {
+          if (opts.signal?.aborted) return resolve();
+          opts.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        const result: RunResult = {
+          status: 'success',
+          sessionId: 's',
+          inputTokens: 100,
+          outputTokens: 40,
+          totalTokens: 140,
+        };
+        yield { type: 'result', result, at };
+        return result;
+      },
+    };
+    const { orchestrator, tracker } = setup({
+      issues: [makeIssue({ id: 'u1', state: 'Todo' })],
+      backend,
+    });
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    // In-flight: tokens accumulated in memory but not yet persisted onto the issue.
+    expect(orchestrator.snapshot().counts.running).toBe(1);
+    expect((await tracker.fetchAllIssues()).find((i) => i.id === 'u1')?.usage).toBeUndefined();
+
+    await orchestrator.stop(); // aborts the run and flushes usage before draining
+    const usage = (await tracker.fetchAllIssues()).find((i) => i.id === 'u1')?.usage;
+    expect(usage?.inputTokens).toBe(100);
+    expect(usage?.outputTokens).toBe(40);
+    expect(usage?.totalTokens).toBe(140);
+  });
+
+  it('C1: persists a resume checkpoint and warm-resumes the session after restart', async () => {
+    const backend = new MockBackend([{ status: 'success', tokens: { input: 10, output: 5 } }]);
+    const { orchestrator, tracker, config } = setup({
+      issues: [makeIssue({ id: 'r1', state: 'Todo' })],
+      backend,
+    });
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    // Turn completed while the issue stayed active → continuation scheduled + resume checkpoint saved.
+    const saved = (await tracker.fetchAllIssues()).find((i) => i.id === 'r1')?.resume;
+    expect(saved?.sessionId).toBe('sess-1');
+    expect(saved?.continuations).toBe(1);
+    await orchestrator.stop();
+
+    // Restart: fresh orchestrator over the same tracker (issue is In Progress → still active).
+    const backend2 = new MockBackend([{ status: 'success' }]);
+    const o2 = new Orchestrator({
+      tracker,
+      backend: backend2,
+      workspaceManager: new FakeWorkspaceManager(),
+      config,
+      promptBuilder: new PromptBuilder('do'),
+    });
+    o2.start();
+    await flush(o2);
+    await o2.runOnce();
+    await flush(o2);
+    // The first post-restart dispatch resumes the persisted agent session instead of cold-starting.
+    expect(backend2.calls.length).toBeGreaterThanOrEqual(1);
+    expect(backend2.calls[0]?.resumeSessionId).toBe('sess-1');
+    await o2.stop();
+  });
+
+  it('C1: does NOT warm-resume a fresh Backlog task (no checkpoint)', async () => {
+    const backend = new MockBackend([{ status: 'success' }]);
+    const { tracker, config } = setup({
+      issues: [makeIssue({ id: 'f1', state: 'Todo' })],
+      backend,
+    });
+    const o = new Orchestrator({
+      tracker,
+      backend,
+      workspaceManager: new FakeWorkspaceManager(),
+      config,
+      promptBuilder: new PromptBuilder('do'),
+    });
+    o.start();
+    await flush(o);
+    await o.runOnce();
+    await flush(o);
+    // A never-run task has no persisted checkpoint → cold dispatch (undefined resume).
+    expect(backend.calls[0]?.resumeSessionId).toBeUndefined();
+    await o.stop();
+  });
+
+  it('Part2: passes the resolved CLAUDE_CONFIG_DIR env through to the backend run', async () => {
+    const backend = new MockBackend([{ status: 'success' }]);
+    const { orchestrator } = setup({
+      issues: [makeIssue({ id: 'e1', state: 'Todo' })],
+      backend,
+      config: { agent: { config_dir: '/home/u/.claude-personal' } },
+    });
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(backend.calls[0]?.env?.['CLAUDE_CONFIG_DIR']).toBe('/home/u/.claude-personal');
+    await orchestrator.stop();
+  });
+
+  it('Part2: omits env entirely when no account is configured', async () => {
+    const backend = new MockBackend([{ status: 'success' }]);
+    const { orchestrator } = setup({ issues: [makeIssue({ id: 'e2', state: 'Todo' })], backend });
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(backend.calls[0]?.env).toBeUndefined();
+    await orchestrator.stop();
   });
 
   it('schedules an exponential-backoff retry on failure', async () => {
