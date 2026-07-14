@@ -26,22 +26,25 @@ import {
 import { startDashboard } from '@symphony/dashboard';
 import { FileTracker, makeFileSemanticTools, supportsIssueCreation } from '@symphony/tracker';
 import { openBrowser } from './open-browser.js';
+import { runUpdate } from './update.js';
 
-// Single source of truth for the printed version: the published package.json shipped next to this
-// bundle (dist/main.js → ../package.json). Reading it at runtime avoids a hand-maintained constant
-// that silently drifts every release.
-function resolveVersion(): string {
+// Single source of truth for the printed name+version: the published package.json shipped next to
+// this bundle (dist/main.js → ../package.json). Reading it at runtime avoids hand-maintained
+// constants that silently drift every release.
+function resolvePackage(): { name: string; version: string } {
   try {
     const pkgPath = fileURLToPath(new URL('../package.json', import.meta.url));
-    const { version } = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: string };
-    if (typeof version === 'string' && version.length > 0) return version;
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: string; version?: string };
+    if (typeof pkg.name === 'string' && typeof pkg.version === 'string' && pkg.version.length > 0)
+      return { name: pkg.name, version: pkg.version };
   } catch {
-    // fall through to sentinel below
+    // fall through to sentinels below
   }
-  return '0.0.0-unknown';
+  return { name: '@andrejvysny/symphony', version: '0.0.0-unknown' };
 }
 
-const VERSION = resolveVersion();
+const PKG = resolvePackage();
+const VERSION = PKG.version;
 
 interface Args {
   positionals: string[];
@@ -269,6 +272,7 @@ Usage:
   symphony init [path] [--force]                      Write a starter WORKFLOW.md
   symphony [WORKFLOW.md] [--port <n>] [--json-logs]   Run the orchestrator
   symphony ticket create "<title>" [--desc <t>] [--state <s>] [--priority <n>]
+  symphony update [--check] [--pm <mgr>] [--registry <url>]   Self-update to the latest npm release
   symphony --version
 
 Options:
@@ -277,6 +281,9 @@ Options:
   --logs-root <d> Dir for raw tmux session logs (default: <tmpdir>/symphony_logs)
   --json-logs     Emit structured JSON logs instead of pretty logs
   --workflow <p>  Path to WORKFLOW.md (default: ./WORKFLOW.md)
+  --check         update: only report whether a newer version exists (no install)
+  --pm <mgr>      update: package manager to install with (npm|pnpm|bun|yarn; default: auto-detect)
+  --registry <u>  update: npm registry to check (default: https://registry.npmjs.org)
   --version, -v   Print version
   --help, -h      Show this help
 
@@ -293,6 +300,10 @@ async function main(argv: string[]): Promise<void> {
   }
   if (args.flags.has('version') || args.flags.has('v') || args.positionals[0] === 'version') {
     process.stdout.write(`symphony ${VERSION}\n`);
+    return;
+  }
+  if (args.positionals[0] === 'update') {
+    await runUpdate(PKG.name, VERSION, args);
     return;
   }
   if (args.positionals[0] === 'init') {
