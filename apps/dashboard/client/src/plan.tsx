@@ -67,6 +67,7 @@ function useLiveLog(issueId: string, active: boolean): string[] {
 }
 
 const STATUS_LABEL: Record<PlanStatus, string> = {
+  queued: 'queued — waiting for a free slot',
   planning: 'planning…',
   awaiting_input: 'waiting for your answer',
   ready: 'plan ready for review',
@@ -133,6 +134,7 @@ export function PlanModal(props: {
   }, [load]);
 
   const status = plan?.status ?? null;
+  const queued = status === 'queued';
   const planning = status === 'planning';
   const awaiting = status === 'awaiting_input' && !!plan?.pendingAsk;
   const hasPlan = plan?.markdown != null && plan.markdown.length > 0;
@@ -140,7 +142,7 @@ export function PlanModal(props: {
   const showStart = !plan || (status === 'failed' && !hasPlan);
   const phase: Phase | null = awaiting
     ? 'questions'
-    : planning
+    : planning || queued
       ? 'drafting'
       : hasPlan
         ? 'review'
@@ -341,7 +343,9 @@ export function PlanModal(props: {
           {viewPhase === 'drafting' && (
             <div class="plan-drafting">
               <div class="plan-drafting-head">
-                {phase === 'drafting' ? (
+                {queued ? (
+                  <span class="t">Queued — waiting for a free planning slot…</span>
+                ) : phase === 'drafting' ? (
                   <>
                     <span class="ping">
                       <span class="ring" />
@@ -356,10 +360,12 @@ export function PlanModal(props: {
               <div class="plan-log-body pm-scroll" data-test="plan-log">
                 {lines.length > 0
                   ? lines.join('')
-                  : phase === 'drafting'
-                    ? 'Waiting for the agent…'
-                    : 'No drafting log to show.'}
-                {phase === 'drafting' && <span class="plan-caret">▍</span>}
+                  : queued
+                    ? 'This plan will start as soon as a planning slot frees.'
+                    : phase === 'drafting'
+                      ? 'Waiting for the agent…'
+                      : 'No drafting log to show.'}
+                {phase === 'drafting' && !queued && <span class="plan-caret">▍</span>}
               </div>
             </div>
           )}

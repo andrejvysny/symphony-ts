@@ -22,6 +22,7 @@ import type {
   NormalizedIssue,
   OrderProposal,
   OrderRun,
+  OrderStatus,
   PlanAsk,
   PlanComment,
   PlanQuestion,
@@ -267,7 +268,10 @@ export class Orchestrator {
     if (supportsPlanStore(tracker) && supportsBoard(tracker)) {
       try {
         for (const issue of await tracker.fetchAllIssues()) {
-          if (issue.plan?.status !== 'planning' || this.state.planRuns.has(issue.id)) continue;
+          const st = issue.plan?.status;
+          // `queued` too: the in-memory queue is empty at boot, so a persisted queued/planning run
+          // has no live worker and must be resolved (else the card spins forever).
+          if ((st !== 'planning' && st !== 'queued') || this.state.planRuns.has(issue.id)) continue;
           await this.persistPlan(issue.id, (p) => {
             const base = this.clearedPlan(p);
             if (p?.markdown) return { ...base, status: 'ready', pendingAsk: null };
@@ -290,7 +294,11 @@ export class Orchestrator {
     if (supportsOrderStore(tracker)) {
       try {
         for (const run of await tracker.listOrders()) {
-          if (run.status !== 'ordering' || this.state.orderRuns.has(run.runId)) continue;
+          if (
+            (run.status !== 'ordering' && run.status !== 'queued') ||
+            this.state.orderRuns.has(run.runId)
+          )
+            continue;
           await this.persistOrder(run.runId, (p) => {
             const base = this.requireOrder(run.runId, p);
             if (p?.proposal) {
@@ -516,29 +524,44 @@ export class Orchestrator {
   async startPlan(
     issueId: string,
     customInstructions?: string,
-  ): Promise<{ started: boolean; reason?: string }> {
+  ): Promise<{ started: boolean; reason?: string; queued?: boolean }> {
     return this.enqueue(async () => {
       const gate = this.planPreconditions();
       if (gate) return { started: false, reason: gate };
       if (this.state.planRuns.has(issueId))
         return { started: false, reason: 'a plan run is already active' };
+      if (this.state.pendingPlans.some((p) => p.key === issueId))
+        return { started: true, queued: true }; // already parked — idempotent re-click
       for (const e of this.state.orderRuns.values())
         if (e.issueIds.includes(issueId))
           return { started: false, reason: 'this ticket is in an active ordering run' };
-      if (this.availableSlots() <= 0) return { started: false, reason: 'no available agent slot' };
       const issue = await this.findIssueById(issueId);
       if (!issue) return { started: false, reason: 'issue not found' };
       const backlog = this.config.tracker.backlog_state;
       if (backlog && issue.state !== backlog)
         return { started: false, reason: `plan is only available for ${backlog} tickets` };
-      await this.persistPlan(issueId, (p) => ({
-        ...this.clearedPlan(p),
-        status: 'planning',
-        pendingAsk: null,
-      }));
-      this.resume(issueId);
-      this.dispatchPlan(issue, { prompt: planInitialPrompt(issue, customInstructions) });
-      return { started: true };
+      const dispatch = async (): Promise<void> => {
+        const fresh = (await this.findIssueById(issueId)) ?? issue;
+        await this.persistPlan(issueId, (p) => ({
+          ...this.clearedPlan(p),
+          status: 'planning',
+          pendingAsk: null,
+        }));
+        this.resume(issueId);
+        this.dispatchPlan(fresh, { prompt: planInitialPrompt(fresh, customInstructions) });
+      };
+      if (this.availablePlanSlots() <= 0) {
+        await this.parkPlan(issueId, 'plan', dispatch, async () => {
+          await this.persistPlan(issueId, (p) => ({
+            ...this.clearedPlan(p),
+            status: 'queued',
+            pendingAsk: null,
+          }));
+        });
+        return { started: true, queued: true };
+      }
+      await dispatch();
+      return { started: true, queued: false };
     });
   }
 
@@ -547,7 +570,7 @@ export class Orchestrator {
     issueId: string,
     askId: string,
     answers: Record<string, string | string[]>,
-  ): Promise<{ ok: boolean; reason?: string }> {
+  ): Promise<{ ok: boolean; reason?: string; queued?: boolean }> {
     return this.enqueue(async () => {
       const tracker = this.tracker;
       if (!supportsPlanStore(tracker))
@@ -573,42 +596,63 @@ export class Orchestrator {
         this.emitBoardChanged();
         return { ok: true };
       }
-      // Pause mode: the run ended when it asked — re-dispatch, resuming the session with the answers.
+      // Pause mode: the run ended when it asked — re-dispatch (or queue), resuming the session.
       if (this.state.planRuns.has(issueId)) return { ok: false, reason: 'plan run still active' };
-      if (this.availableSlots() <= 0)
-        return { ok: false, reason: 'no available agent slot to resume' };
+      if (this.state.pendingPlans.some((p) => p.key === issueId)) return { ok: true, queued: true };
       const issue = await this.findIssueById(issueId);
       if (!issue) return { ok: false, reason: 'issue not found' };
       const sessionId = updated?.sessionId;
-      this.dispatchPlan(issue, {
-        prompt: planAnswersPrompt(issue, matched, answers),
-        ...(sessionId !== undefined ? { resumeSessionId: sessionId } : {}),
-      });
+      const matchedQuestions = matched; // narrowed above (guarded !matched); const keeps the narrowing
+      const dispatch = async (): Promise<void> => {
+        const fresh = (await this.findIssueById(issueId)) ?? issue;
+        this.dispatchPlan(fresh, {
+          prompt: planAnswersPrompt(fresh, matchedQuestions, answers),
+          ...(sessionId !== undefined ? { resumeSessionId: sessionId } : {}),
+        });
+      };
+      if (this.availablePlanSlots() <= 0) {
+        await this.parkPlan(issueId, 'plan', dispatch, async () => {
+          await this.persistPlan(issueId, (p) => ({ ...this.basePlan(p), status: 'queued' }));
+        });
+        this.emitBoardChanged();
+        return { ok: true, queued: true };
+      }
+      await dispatch();
       this.emitBoardChanged();
-      return { ok: true };
+      return { ok: true, queued: false };
     });
   }
 
   /** Re-run the plan agent to revise the plan, addressing the operator's open comments. */
-  async revisePlan(issueId: string): Promise<{ ok: boolean; reason?: string }> {
+  async revisePlan(issueId: string): Promise<{ ok: boolean; reason?: string; queued?: boolean }> {
     return this.enqueue(async () => {
       const tracker = this.tracker;
       if (!supportsPlanStore(tracker))
         return { ok: false, reason: 'tracker does not support plans' };
       if (this.state.planRuns.has(issueId))
         return { ok: false, reason: 'a plan run is already active' };
-      if (this.availableSlots() <= 0) return { ok: false, reason: 'no available agent slot' };
+      if (this.state.pendingPlans.some((p) => p.key === issueId)) return { ok: true, queued: true };
       const plan = await tracker.getPlan(issueId);
       if (!plan?.markdown) return { ok: false, reason: 'no plan to revise' };
       const issue = await this.findIssueById(issueId);
       if (!issue) return { ok: false, reason: 'issue not found' };
       const unresolved = plan.comments.filter((c) => !c.resolved);
-      await this.persistPlan(issueId, (p) => ({ ...this.clearedPlan(p), status: 'planning' }));
-      this.dispatchPlan(issue, {
-        prompt: planRevisionPrompt(issue, unresolved),
-        ...(plan.sessionId !== undefined ? { resumeSessionId: plan.sessionId } : {}),
-      });
-      return { ok: true };
+      const dispatch = async (): Promise<void> => {
+        const fresh = (await this.findIssueById(issueId)) ?? issue;
+        await this.persistPlan(issueId, (p) => ({ ...this.clearedPlan(p), status: 'planning' }));
+        this.dispatchPlan(fresh, {
+          prompt: planRevisionPrompt(fresh, unresolved),
+          ...(plan.sessionId !== undefined ? { resumeSessionId: plan.sessionId } : {}),
+        });
+      };
+      if (this.availablePlanSlots() <= 0) {
+        await this.parkPlan(issueId, 'plan', dispatch, async () => {
+          await this.persistPlan(issueId, (p) => ({ ...this.clearedPlan(p), status: 'queued' }));
+        });
+        return { ok: true, queued: true };
+      }
+      await dispatch();
+      return { ok: true, queued: false };
     });
   }
 
@@ -715,6 +759,7 @@ export class Orchestrator {
   async cancelPlan(issueId: string): Promise<{ cancelled: boolean }> {
     return this.enqueue(async () => {
       this.rejectPendingAsksFor(issueId, 'plan cancelled');
+      const dequeued = this.dequeuePending(issueId);
       const entry = this.state.planRuns.get(issueId);
       if (entry) {
         entry.run.abort.abort(); // onPlanWorkerExit finalizes status
@@ -726,7 +771,7 @@ export class Orchestrator {
           : this.basePlan(p),
       );
       this.emitBoardChanged();
-      return { cancelled: false };
+      return { cancelled: dequeued };
     });
   }
 
@@ -940,6 +985,7 @@ export class Orchestrator {
     const entry = this.state.planRuns.get(issueId);
     if (!entry) return;
     this.state.planRuns.delete(issueId);
+    this.scheduleTick(0); // freed a plan slot: drain the next queued plan / resume impl
     this.rejectPendingAsksFor(issueId, 'plan run ended');
     this.state.totals.secondsRunning += (this.now() - entry.run.startedAt) / 1000;
     const log = this.logger.child({ issue_id: issueId, issue_identifier: entry.run.identifier });
@@ -1060,7 +1106,7 @@ export class Orchestrator {
   async startOrder(
     ticketIds: string[],
     customInstructions?: string,
-  ): Promise<{ started: boolean; runId?: string; reason?: string }> {
+  ): Promise<{ started: boolean; runId?: string; reason?: string; queued?: boolean }> {
     return this.enqueue(async () => {
       const gate = this.orderPreconditions();
       if (gate) return { started: false, reason: gate };
@@ -1072,7 +1118,6 @@ export class Orchestrator {
           started: false,
           reason: `select at most ${this.config.order.max_subset_size} tickets`,
         };
-      if (this.availableSlots() <= 0) return { started: false, reason: 'no available agent slot' };
       if (!supportsBoard(this.tracker))
         return { started: false, reason: 'tracker does not support board reads' };
       const all = await this.tracker.fetchAllIssues().catch(() => []);
@@ -1096,22 +1141,34 @@ export class Orchestrator {
       const sorted = sortForDispatch(issues);
       const instructions = customInstructions?.trim();
       const ts = new Date(this.now()).toISOString();
-      await this.persistOrder(runId, () => ({
+      const artifact = (status: OrderStatus): OrderRun => ({
         runId,
-        status: 'ordering',
+        status,
         selected: sorted.map((i) => ({ id: i.id, identifier: i.identifier, title: i.title })),
         ...(instructions ? { customInstructions: instructions } : {}),
         qa: [],
         revision: 0,
         createdAt: ts,
         updatedAt: ts,
-      }));
-      this.dispatchOrder(runId, sorted, {
-        prompt: orderInitialPrompt(sorted, instructions),
-        ...(instructions !== undefined ? { customInstructions: instructions } : {}),
       });
+      const dispatch = async (): Promise<void> => {
+        await this.persistOrder(runId, () => artifact('ordering'));
+        this.dispatchOrder(runId, sorted, {
+          prompt: orderInitialPrompt(sorted, instructions),
+          ...(instructions !== undefined ? { customInstructions: instructions } : {}),
+        });
+      };
+      // No plan slot → park in the queue; else dispatch inline (same call depth as a direct run).
+      if (this.availablePlanSlots() <= 0) {
+        await this.parkPlan(runId, 'order', dispatch, async () => {
+          await this.persistOrder(runId, () => artifact('queued'));
+        });
+        this.emitBoardChanged();
+        return { started: true, runId, queued: true };
+      }
+      await dispatch();
       this.emitBoardChanged();
-      return { started: true, runId };
+      return { started: true, runId, queued: false };
     });
   }
 
@@ -1120,7 +1177,7 @@ export class Orchestrator {
     runId: string,
     askId: string,
     answers: Record<string, string | string[]>,
-  ): Promise<{ ok: boolean; reason?: string }> {
+  ): Promise<{ ok: boolean; reason?: string; queued?: boolean }> {
     return this.enqueue(async () => {
       if (!supportsOrderStore(this.tracker))
         return { ok: false, reason: 'tracker does not support sequencing' };
@@ -1144,24 +1201,37 @@ export class Orchestrator {
         this.emitBoardChanged();
         return { ok: true };
       }
-      // Pause mode: re-dispatch, resuming the session with the answers.
+      // Pause mode: re-dispatch (or queue), resuming the session with the answers.
       if (this.state.orderRuns.has(runId))
         return { ok: false, reason: 'ordering run still active' };
-      if (this.availableSlots() <= 0)
-        return { ok: false, reason: 'no available agent slot to resume' };
+      if (this.state.pendingPlans.some((p) => p.key === runId)) return { ok: true, queued: true };
       if (!updated) return { ok: false, reason: 'order run not found' };
       const issues = await this.resolveOrderIssues(updated);
       if (issues.length < 2) return { ok: false, reason: 'fewer than 2 selected tickets remain' };
-      const sorted = sortForDispatch(issues);
-      this.dispatchOrder(runId, sorted, {
-        prompt: orderAnswersPrompt(matched, answers),
-        ...(updated.sessionId !== undefined ? { resumeSessionId: updated.sessionId } : {}),
-        ...(updated.customInstructions !== undefined
-          ? { customInstructions: updated.customInstructions }
-          : {}),
-      });
+      const resumeSessionId = updated.sessionId;
+      const orderInstructions = updated.customInstructions;
+      const matchedQuestions = matched; // narrowed above (guarded !matched); const keeps the narrowing
+      const dispatch = async (): Promise<void> => {
+        const sorted = sortForDispatch(issues);
+        this.dispatchOrder(runId, sorted, {
+          prompt: orderAnswersPrompt(matchedQuestions, answers),
+          ...(resumeSessionId !== undefined ? { resumeSessionId } : {}),
+          ...(orderInstructions !== undefined ? { customInstructions: orderInstructions } : {}),
+        });
+      };
+      if (this.availablePlanSlots() <= 0) {
+        await this.parkPlan(runId, 'order', dispatch, async () => {
+          await this.persistOrder(runId, (p) => ({
+            ...this.requireOrder(runId, p),
+            status: 'queued',
+          }));
+        });
+        this.emitBoardChanged();
+        return { ok: true, queued: true };
+      }
+      await dispatch();
       this.emitBoardChanged();
-      return { ok: true };
+      return { ok: true, queued: false };
     });
   }
 
@@ -1169,13 +1239,13 @@ export class Orchestrator {
   async reRunOrder(
     runId: string,
     customInstructions?: string,
-  ): Promise<{ ok: boolean; reason?: string }> {
+  ): Promise<{ ok: boolean; reason?: string; queued?: boolean }> {
     return this.enqueue(async () => {
       const gate = this.orderPreconditions();
       if (gate) return { ok: false, reason: gate };
       if (this.state.orderRuns.has(runId))
         return { ok: false, reason: 'an ordering run is already active' };
-      if (this.availableSlots() <= 0) return { ok: false, reason: 'no available agent slot' };
+      if (this.state.pendingPlans.some((p) => p.key === runId)) return { ok: true, queued: true };
       if (!supportsOrderStore(this.tracker))
         return { ok: false, reason: 'tracker does not support sequencing' };
       const run = await this.tracker.getOrder(runId);
@@ -1185,21 +1255,35 @@ export class Orchestrator {
       const issues = await this.resolveOrderIssues(run);
       if (issues.length < 2) return { ok: false, reason: 'fewer than 2 selected tickets remain' };
       const instructions = customInstructions?.trim() || run.customInstructions;
-      await this.persistOrder(runId, (p) => {
-        const base = this.requireOrder(runId, p);
-        const next: OrderRun = { ...base, status: 'ordering', pendingAsk: null };
-        delete next.error;
-        delete next.errorCategory;
-        return next;
-      });
-      const sorted = sortForDispatch(issues);
-      this.dispatchOrder(runId, sorted, {
-        prompt: orderInitialPrompt(sorted, instructions),
-        ...(run.sessionId !== undefined ? { resumeSessionId: run.sessionId } : {}),
-        ...(instructions !== undefined ? { customInstructions: instructions } : {}),
-      });
+      const resumeSessionId = run.sessionId;
+      const dispatch = async (): Promise<void> => {
+        await this.persistOrder(runId, (p) => {
+          const base = this.requireOrder(runId, p);
+          const next: OrderRun = { ...base, status: 'ordering', pendingAsk: null };
+          delete next.error;
+          delete next.errorCategory;
+          return next;
+        });
+        const sorted = sortForDispatch(issues);
+        this.dispatchOrder(runId, sorted, {
+          prompt: orderInitialPrompt(sorted, instructions),
+          ...(resumeSessionId !== undefined ? { resumeSessionId } : {}),
+          ...(instructions !== undefined ? { customInstructions: instructions } : {}),
+        });
+      };
+      if (this.availablePlanSlots() <= 0) {
+        await this.parkPlan(runId, 'order', dispatch, async () => {
+          await this.persistOrder(runId, (p) => ({
+            ...this.requireOrder(runId, p),
+            status: 'queued',
+          }));
+        });
+        this.emitBoardChanged();
+        return { ok: true, queued: true };
+      }
+      await dispatch();
       this.emitBoardChanged();
-      return { ok: true };
+      return { ok: true, queued: false };
     });
   }
 
@@ -1335,6 +1419,7 @@ export class Orchestrator {
   async cancelOrder(runId: string): Promise<{ cancelled: boolean }> {
     return this.enqueue(async () => {
       this.rejectPendingAsksForRun(runId, 'ordering cancelled');
+      const dequeued = this.dequeuePending(runId);
       const entry = this.state.orderRuns.get(runId);
       if (entry) {
         entry.run.abort.abort(); // onOrderWorkerExit finalizes status
@@ -1350,7 +1435,7 @@ export class Orchestrator {
           : this.requireOrder(runId, p),
       );
       this.emitBoardChanged();
-      return { cancelled: false };
+      return { cancelled: dequeued };
     });
   }
 
@@ -1490,6 +1575,7 @@ export class Orchestrator {
     const entry = this.state.orderRuns.get(runId);
     if (!entry) return;
     this.state.orderRuns.delete(runId);
+    this.scheduleTick(0); // freed a plan slot: drain the next queued plan / resume impl
     this.rejectPendingAsksForRun(runId, 'ordering run ended');
     this.state.totals.secondsRunning += (this.now() - entry.run.startedAt) / 1000;
     const log = this.logger.child({ run_id: runId });
@@ -1563,6 +1649,7 @@ export class Orchestrator {
       this.rejectAllPendingAsks('switching project');
       this.state.planRuns.clear();
       this.state.orderRuns.clear();
+      this.state.pendingPlans = [];
       this.state.running.clear();
       this.state.claimed.clear();
       this.state.completed.clear();
@@ -1692,6 +1779,7 @@ export class Orchestrator {
       backend: this.backend.kind,
       branch_prefix: this.config.workspace.branch_prefix,
       max_concurrent_agents: this.config.agent.max_concurrent_agents,
+      max_concurrent_plans: this.config.agent.max_concurrent_plans,
       poll_interval_ms: this.config.polling.interval_ms,
       max_turns: this.config.agent.max_turns,
       max_continuations: this.config.agent.max_continuations,
@@ -1752,8 +1840,13 @@ export class Orchestrator {
         return;
       }
 
+      // Read-only plan/order runs get their own pool AND dispatch priority: drain the plan queue
+      // before implementation so (in single_dir) queued plans run in the gap a finished impl leaves,
+      // and the next impl waits until they finish (availableImplSlots is 0 while plans are queued/live).
+      await this.drainPlanQueue();
+
       for (const issue of sortForDispatch(candidates)) {
-        if (this.availableSlots() <= 0) break;
+        if (this.availableImplSlots() <= 0) break;
         if (this.shouldDispatch(issue)) await this.dispatch(issue, 0);
       }
     } finally {
@@ -1794,14 +1887,76 @@ export class Orchestrator {
 
   // ---- dispatch decisions ----
 
-  private availableSlots(): number {
-    // Plan + order runs share the execution concurrency budget (so single_dir never overlaps two
-    // runs in the same dir, and worktree mode respects max_concurrent_agents overall). An order run
-    // holds ONE slot regardless of how many tickets it sequences.
-    const busy = this.state.running.size + this.state.planRuns.size + this.state.orderRuns.size;
-    // single_dir mode runs ONE task at a time (the agent works directly in the project dir).
-    if (this.config.workspace.mode === 'single_dir') return busy > 0 ? 0 : 1;
-    return Math.max(this.config.agent.max_concurrent_agents - busy, 0);
+  /**
+   * Free IMPLEMENTATION slots (the writers — {@link worker}). In single_dir the agent works directly
+   * in the ONE shared repo dir, so impl runs 1-at-a-time AND never overlaps a read-only plan/order run
+   * in that dir; a non-empty plan queue also holds impl back so queued plans drain FIRST (plan
+   * priority). In worktree each impl run gets its own worktree, so the pool is independent of plans
+   * (up to `max_concurrent_agents`).
+   */
+  private availableImplSlots(): number {
+    if (this.config.workspace.mode === 'single_dir') {
+      const planBusy =
+        this.state.planRuns.size > 0 ||
+        this.state.orderRuns.size > 0 ||
+        this.state.pendingPlans.length > 0;
+      return this.state.running.size > 0 || planBusy ? 0 : 1;
+    }
+    return Math.max(this.config.agent.max_concurrent_agents - this.state.running.size, 0);
+  }
+
+  /**
+   * Free READ-ONLY plan/order slots. These runs never write the tree (permissionMode:'plan'), so they
+   * get their OWN pool of size `max_concurrent_plans` (an order run holds ONE slot regardless of how
+   * many tickets it sequences). In single_dir they still share the one repo dir with the writer, so no
+   * plan may START while an implementation runs (exclusivity); once impl is idle, up to the cap run in
+   * parallel. In worktree the pool is fully independent of implementation runs.
+   */
+  private availablePlanSlots(): number {
+    if (this.config.workspace.mode === 'single_dir' && this.state.running.size > 0) return 0;
+    const running = this.state.planRuns.size + this.state.orderRuns.size;
+    return Math.max(this.config.agent.max_concurrent_plans - running, 0);
+  }
+
+  /**
+   * Dispatch queued plan/order runs (FIFO) up to the free read-only pool. Called before the impl loop
+   * in {@link cycle} (plan priority) and re-run whenever a slot frees (worker exit → scheduleTick(0)).
+   */
+  private async drainPlanQueue(): Promise<void> {
+    while (this.state.pendingPlans.length > 0 && this.availablePlanSlots() > 0) {
+      const next = this.state.pendingPlans.shift();
+      if (!next) break;
+      try {
+        await next.dispatch();
+      } catch (e) {
+        this.logger.warn({ key: next.key, error: String(e) }, 'queued plan dispatch failed');
+      }
+    }
+  }
+
+  /** Remove a parked plan/order from the queue (cancel path). Returns true if one was removed. */
+  private dequeuePending(key: string): boolean {
+    const before = this.state.pendingPlans.length;
+    this.state.pendingPlans = this.state.pendingPlans.filter((p) => p.key !== key);
+    return this.state.pendingPlans.length < before;
+  }
+
+  /**
+   * Park a plan/order dispatch in the queue (persisting `queued` via `persistQueued` so the UI reflects
+   * it). Called ONLY when {@link availablePlanSlots} is 0 — the immediate-dispatch path stays inline at
+   * each call site (`if (availablePlanSlots() <= 0) park; else await dispatch()`), so a directly
+   * dispatched run fires its worker at the same call depth as a non-queued run and the operator flow's
+   * timing is unchanged. `dispatch` is re-invoked verbatim at drain time. Deduped by `key`.
+   */
+  private async parkPlan(
+    key: string,
+    kind: 'plan' | 'order',
+    dispatch: () => Promise<void>,
+    persistQueued: () => Promise<void>,
+  ): Promise<void> {
+    if (this.state.pendingPlans.some((p) => p.key === key)) return;
+    await persistQueued();
+    this.state.pendingPlans.push({ key, kind, dispatch });
   }
 
   private runningCountForState(state: string): number {
@@ -2017,6 +2172,9 @@ export class Orchestrator {
     if (!entry) return;
     this.state.running.delete(issueId);
     this.state.totals.secondsRunning += (this.now() - entry.startedAt) / 1000;
+    // A slot freed: re-cycle now (no-op during shutdown) so queued plans drain with priority and the
+    // next impl dispatches immediately instead of waiting for the poll interval.
+    this.scheduleTick(0);
     const log = this.logger.child({ issue_id: issueId, issue_identifier: entry.identifier });
 
     // Persist this run's accumulated tokens/cost onto the task (best-effort) so the count survives
@@ -2311,7 +2469,7 @@ export class Orchestrator {
       this.state.continuations.delete(issueId);
       return;
     }
-    if (this.availableSlots() > 0) {
+    if (this.availableImplSlots() > 0) {
       await this.dispatch(fresh, r.attempt);
     } else {
       this.scheduleRetry(fresh, r.attempt, 'failure', 'no available orchestrator slots');
@@ -2614,6 +2772,7 @@ export interface RuntimeInfo {
   /** Git branch prefix (e.g. "symphony/"); branch = `${branch_prefix}${identifier}`. */
   branch_prefix: string;
   max_concurrent_agents: number;
+  max_concurrent_plans: number;
   poll_interval_ms: number;
   max_turns: number;
   max_continuations: number;

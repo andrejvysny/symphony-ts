@@ -218,6 +218,7 @@ export interface RuntimeInfo {
   backend: string;
   branch_prefix: string;
   max_concurrent_agents: number;
+  max_concurrent_plans: number;
   poll_interval_ms: number;
   max_turns: number;
   max_continuations: number;
@@ -352,6 +353,7 @@ export interface SettingsDTO {
     max_turns: number;
     max_continuations: number;
     max_concurrent_agents: number;
+    max_concurrent_plans: number;
     max_retry_backoff_ms: number;
     turn_timeout_ms: number;
     stall_timeout_ms: number;

@@ -44,6 +44,7 @@ export function SettingsModal(props: { onClose: () => void; onSaved: () => void 
           max_turns: form.agent.max_turns,
           max_continuations: form.agent.max_continuations,
           max_concurrent_agents: form.agent.max_concurrent_agents,
+          max_concurrent_plans: form.agent.max_concurrent_plans,
           max_retry_backoff_ms: form.agent.max_retry_backoff_ms,
           turn_timeout_ms: form.agent.turn_timeout_ms,
           stall_timeout_ms: form.agent.stall_timeout_ms,
@@ -156,6 +157,12 @@ export function SettingsModal(props: { onClose: () => void; onSaved: () => void 
                   form.agent.max_concurrent_agents,
                   (n) => setAgent('max_concurrent_agents', n),
                   'set-max-concurrent',
+                )}
+                {numField(
+                  'Max concurrent plans',
+                  form.agent.max_concurrent_plans,
+                  (n) => setAgent('max_concurrent_plans', n),
+                  'set-max-concurrent-plans',
                 )}
                 {numField(
                   'Max turns',

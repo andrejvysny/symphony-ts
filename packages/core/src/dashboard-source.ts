@@ -208,6 +208,7 @@ export interface SettingsDTO {
     max_turns: number;
     max_continuations: number;
     max_concurrent_agents: number;
+    max_concurrent_plans: number;
     max_retry_backoff_ms: number;
     turn_timeout_ms: number;
     stall_timeout_ms: number;
@@ -230,6 +231,7 @@ export interface SettingsAgentPatch {
   max_turns?: number;
   max_continuations?: number;
   max_concurrent_agents?: number;
+  max_concurrent_plans?: number;
   max_retry_backoff_ms?: number;
   turn_timeout_ms?: number;
   stall_timeout_ms?: number;
@@ -708,6 +710,7 @@ export function buildDashboardSource(
           max_turns: c.agent.max_turns,
           max_continuations: c.agent.max_continuations,
           max_concurrent_agents: c.agent.max_concurrent_agents,
+          max_concurrent_plans: c.agent.max_concurrent_plans,
           max_retry_backoff_ms: c.agent.max_retry_backoff_ms,
           turn_timeout_ms: c.agent.turn_timeout_ms,
           stall_timeout_ms: c.agent.stall_timeout_ms,

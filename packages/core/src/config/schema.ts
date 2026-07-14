@@ -144,6 +144,13 @@ export const agentSchema = z
      */
     max_agent_steps: z.number().int().positive().optional(),
     max_concurrent_agents: z.number().int().positive().default(10),
+    /**
+     * Concurrency cap for READ-ONLY plan + order/sequence runs. These runs never write the tree
+     * (permissionMode:'plan'), so they get their OWN pool separate from implementation runs: in
+     * single_dir the operator can run several plans in parallel (and queue more) even though impl
+     * stays 1-at-a-time; in worktree the two pools are fully independent. Default 3.
+     */
+    max_concurrent_plans: z.number().int().positive().default(3),
     max_concurrent_agents_by_state: z.record(z.string(), z.number().int().positive()).default({}),
     max_retry_backoff_ms: z.number().int().positive().default(300_000),
     /** Max consecutive failure retries before an issue is blocked for operator input. 0 = unlimited. */

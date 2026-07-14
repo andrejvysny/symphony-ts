@@ -99,7 +99,7 @@ const planCommentSchema = z.object({
   author: z.enum(['operator', 'agent']),
 });
 const planSchema = z.object({
-  status: z.enum(['planning', 'awaiting_input', 'ready', 'approved', 'failed']),
+  status: z.enum(['queued', 'planning', 'awaiting_input', 'ready', 'approved', 'failed']),
   markdown: z.string().optional(),
   editedByUser: z.boolean().optional(),
   sessionId: z.string().optional(),
@@ -160,7 +160,7 @@ const orderProposalSchema = z.object({
 });
 const orderRunSchema = z.object({
   runId: z.string(),
-  status: z.enum(['ordering', 'awaiting_input', 'ready', 'approved', 'failed']),
+  status: z.enum(['queued', 'ordering', 'awaiting_input', 'ready', 'approved', 'failed']),
   selected: z.array(orderTicketRefSchema),
   customInstructions: z.string().optional(),
   proposal: orderProposalSchema.optional(),

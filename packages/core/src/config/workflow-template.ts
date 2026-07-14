@@ -30,6 +30,7 @@ agent:
   backend: claude-sdk          # claude-sdk | claude-cli | codex-cli | opencode-cli
   permission_mode: bypassPermissions
   max_concurrent_agents: 5
+  max_concurrent_plans: 3      # parallel read-only plan/order runs (own pool; impl stays capped above)
 
 server:
   port: 4500                   # dashboard at http://127.0.0.1:4500/

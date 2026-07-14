@@ -73,6 +73,18 @@ export interface OrderRunEntry {
 }
 
 /**
+ * A plan/order run requested while no planning slot was free — parked in {@link OrchestratorState.pendingPlans}
+ * (a FIFO) until one frees, then dispatched. `dispatch` is a closure that re-fetches the issue(s) at
+ * drain time and calls `dispatchPlan`/`dispatchOrder`. In-memory only (a restart resets any persisted
+ * `queued` status; the operator re-triggers). `key` = issue id (plan) or run id (order), for dedup.
+ */
+export interface PendingPlan {
+  key: string;
+  kind: 'plan' | 'order';
+  dispatch: () => Promise<void>;
+}
+
+/**
  * A live-mode `symphony_ask` awaiting an operator answer — resolves the agent's blocked tool call.
  * Carries the owning issue id (plan track) OR run id (order track) so teardown can reject the right
  * subset.
@@ -128,8 +140,13 @@ export interface OrchestratorState {
   restartResumes: Map<string, string>;
   /** Live plan runs (the read-only "Plan" track), keyed by issue id. Shares the concurrency budget. */
   planRuns: Map<string, PlanRunEntry>;
-  /** Live ordering runs (the Sequence track), keyed by run id. Shares the concurrency budget. */
+  /** Live ordering runs (the Sequence track), keyed by run id. Shares the read-only plan pool. */
   orderRuns: Map<string, OrderRunEntry>;
+  /**
+   * FIFO of plan/order runs requested while no planning slot was free (drained by `drainPlanQueue`,
+   * with priority over implementation dispatch). See {@link PendingPlan}.
+   */
+  pendingPlans: PendingPlan[];
   /** Live-mode `symphony_ask` calls awaiting an operator answer, keyed by ask id. */
   pendingAsks: Map<string, PendingAsk>;
   totals: Totals;
@@ -150,6 +167,7 @@ export function createState(): OrchestratorState {
     restartResumes: new Map(),
     planRuns: new Map(),
     orderRuns: new Map(),
+    pendingPlans: [],
     pendingAsks: new Map(),
     totals: {
       inputTokens: 0,

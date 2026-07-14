@@ -58,8 +58,12 @@ export interface ResumeCheckpoint {
   continuations: number;
 }
 
-/** Lifecycle of an issue's plan-mode artifact (read-only planning run + operator review). */
-export type PlanStatus = 'planning' | 'awaiting_input' | 'ready' | 'approved' | 'failed';
+/**
+ * Lifecycle of an issue's plan-mode artifact (read-only planning run + operator review).
+ * `queued` = requested but parked in the plan queue (no free planning slot yet); it dispatches
+ * to `planning` when a slot frees (in single_dir, after the running implementation finishes).
+ */
+export type PlanStatus = 'queued' | 'planning' | 'awaiting_input' | 'ready' | 'approved' | 'failed';
 
 /** One selectable option in a plan-mode question (mirrors the Claude AskUserQuestion schema). */
 export interface PlanQuestionOption {
@@ -135,8 +139,17 @@ export interface IssuePlan {
   updatedAt: string;
 }
 
-/** Lifecycle of a Sequence ordering run (read-only analysis of a subset of Backlog tickets). */
-export type OrderStatus = 'ordering' | 'awaiting_input' | 'ready' | 'approved' | 'failed';
+/**
+ * Lifecycle of a Sequence ordering run (read-only analysis of a subset of Backlog tickets).
+ * `queued` mirrors {@link PlanStatus} — parked in the plan queue until a planning slot frees.
+ */
+export type OrderStatus =
+  | 'queued'
+  | 'ordering'
+  | 'awaiting_input'
+  | 'ready'
+  | 'approved'
+  | 'failed';
 
 /** A selected ticket snapshotted into an order run (so the review survives later ticket edits). */
 export interface OrderTicketRef {
