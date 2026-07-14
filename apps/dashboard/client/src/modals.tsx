@@ -457,7 +457,7 @@ export function TicketModal(props: {
   };
 
   // ---- Human-review actions: resolve targets from the workflow (no hardcoded state names) ----
-  // Done/Cancelled come from board-state type. Rework sends the ticket back to In Progress with a
+  // Done/Cancelled come from board-state type. Rework re-queues the ticket in the entry lane with a
   // `rework` tag (Rework is no longer a state). The section shows only while the issue is in review.
   const reviewState = props.meta?.review_state;
   const inReview = reviewState !== undefined && currentState === reviewState;
@@ -466,6 +466,13 @@ export function TicketModal(props: {
   const inProgressName = props.meta?.in_progress_state;
   const reworkState = inProgressName
     ? props.states.find((s) => s.name === inProgressName)
+    : undefined;
+  // Entry lane = first active state (e.g. Todo): the queue the orchestrator dispatches FROM, promoting
+  // it to In Progress only on actual pickup. Rework targets this (not In Progress directly) so a
+  // reworked ticket waits in the queue instead of falsely showing as active while another agent runs.
+  const entryLaneName = props.meta?.active_states?.[0];
+  const entryLaneState = entryLaneName
+    ? props.states.find((s) => s.name === entryLaneName)
     : undefined;
   // Post the notes (if any), then move. Used by Accept / Discard.
   const reviewMove = async (target: BoardStateDTO | undefined) => {
@@ -484,9 +491,10 @@ export function TicketModal(props: {
       setBusy(false);
     }
   };
-  // Rework: tag the ticket `rework` and send it back to In Progress so the agent picks it up again.
+  // Rework: tag the ticket `rework` and re-queue it in the entry lane so the orchestrator dispatches it
+  // when a slot frees (promoting it to In Progress on pickup), instead of jumping straight to In Progress.
   const reworkAction = async () => {
-    if (!reworkState) return;
+    if (!entryLaneState) return;
     setBusy(true);
     setErr(null);
     try {
@@ -496,7 +504,7 @@ export function TicketModal(props: {
         setLabels(next);
         await api.updateIssue(i.id, { labels: next });
       }
-      await api.moveIssue(i.id, reworkState.id);
+      await api.moveIssue(i.id, entryLaneState.id);
       setReviewNotes('');
       await load();
       props.onChanged();
@@ -1097,11 +1105,11 @@ export function TicketModal(props: {
                     <button
                       class="btn sm"
                       data-test="review-rework"
-                      disabled={busy || !reworkState}
+                      disabled={busy || !entryLaneState}
                       title={
-                        reworkState
-                          ? `Rework — tag 'rework' and send back to ${reworkState.name}`
-                          : 'no In Progress state'
+                        entryLaneState
+                          ? `Rework — tag 'rework' and re-queue in ${entryLaneState.name}`
+                          : 'no entry-lane state'
                       }
                       onClick={() => void reworkAction()}
                     >
