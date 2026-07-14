@@ -86,6 +86,20 @@ interface Attachment {
   ext: string;
 }
 
+/** Extract image files from a paste (CMD+V) event — used to attach clipboard screenshots to tickets. */
+function clipboardImages(e: ClipboardEvent): File[] {
+  const items = e.clipboardData?.items;
+  if (!items) return [];
+  const files: File[] = [];
+  for (const it of Array.from(items)) {
+    if (it.kind === 'file' && it.type.startsWith('image/')) {
+      const f = it.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  return files;
+}
+
 export function CreateTicketModal(props: {
   states: BoardStateDTO[];
   preselectedStateId?: string | null;
@@ -113,7 +127,7 @@ export function CreateTicketModal(props: {
     [],
   );
 
-  const add = (files: FileList | null) => {
+  const add = (files: FileList | File[] | null) => {
     const next: Attachment[] = [];
     for (const file of Array.from(files ?? [])) {
       const isImg = file.type.startsWith('image/');
@@ -183,9 +197,16 @@ export function CreateTicketModal(props: {
           <span>Description (markdown)</span>
           <textarea
             data-test="ticket-desc"
-            placeholder="Context, acceptance criteria, links…"
+            placeholder="Context, acceptance criteria, links… (paste screenshots with ⌘V)"
             value={description}
             onInput={(e) => setDescription((e.target as HTMLTextAreaElement).value)}
+            onPaste={(e) => {
+              const imgs = clipboardImages(e);
+              if (imgs.length) {
+                e.preventDefault(); // attach the screenshot instead of pasting a data-URL blob as text
+                add(imgs);
+              }
+            }}
           />
         </label>
         <label class="field">
@@ -547,7 +568,7 @@ export function TicketModal(props: {
     }
   };
 
-  const addAttachments = async (files: FileList | null) => {
+  const addAttachments = async (files: FileList | File[] | null) => {
     const list = Array.from(files ?? []);
     if (list.length === 0) return;
     setBusy(true);
@@ -685,11 +706,18 @@ export function TicketModal(props: {
                   class="desc-edit"
                   data-test="edit-description"
                   autofocus
-                  placeholder="Add a description… (markdown)"
+                  placeholder="Add a description… (markdown; paste screenshots with ⌘V)"
                   value={description}
                   onInput={(e) => {
                     setDescription((e.target as HTMLTextAreaElement).value);
                     touch();
+                  }}
+                  onPaste={(e) => {
+                    const imgs = clipboardImages(e);
+                    if (imgs.length) {
+                      e.preventDefault(); // upload the screenshot as an attachment on this issue
+                      void addAttachments(imgs);
+                    }
                   }}
                   onBlur={() => setEditingDesc(false)}
                 />
@@ -1087,10 +1115,37 @@ export function TicketModal(props: {
                   <textarea
                     class="review-notes"
                     data-test="review-notes"
-                    placeholder="Notes (optional, attached to the action)…"
+                    placeholder="Notes (optional, attached to the action)… paste screenshots with ⌘V"
                     value={reviewNotes}
                     disabled={busy}
                     onInput={(e) => setReviewNotes((e.target as HTMLTextAreaElement).value)}
+                    onPaste={(e) => {
+                      const imgs = clipboardImages(e);
+                      if (!imgs.length) return;
+                      e.preventDefault();
+                      // Upload each screenshot as an issue attachment, then reference it in the note so
+                      // the rework comment carries it and the agent sees it on the next run.
+                      void (async () => {
+                        setBusy(true);
+                        setErr(null);
+                        try {
+                          for (const f of imgs) {
+                            const form = new FormData();
+                            form.append('files', f, f.name);
+                            const { url } = await api.addAttachment(i.id, form);
+                            setReviewNotes(
+                              (n) =>
+                                `${n}${n && !n.endsWith('\n') ? '\n' : ''}![${f.name}](${url})\n`,
+                            );
+                          }
+                          await load();
+                        } catch (e2) {
+                          setErr((e2 as Error).message);
+                        } finally {
+                          setBusy(false);
+                        }
+                      })();
+                    }}
                   />
                   <div class="review-btns">
                     <button

@@ -16,6 +16,7 @@ import { CreateTicketModal, TicketModal } from './modals.js';
 import { PlanModal } from './plan.js';
 import { SequenceView } from './sequence.js';
 import { CreateProjectModal, ManageProjectsModal, ProjectSwitcher } from './projects.js';
+import { DevServerControls } from './devserver.js';
 import { SettingsModal } from './settings.js';
 import { UsageGauge } from './usage-gauge.js';
 import { LiveDot, ThemeToggle } from './util.js';
@@ -277,6 +278,7 @@ export function App() {
               </button>
             )}
           </div>
+          {!noProject && caps?.dev_server && <DevServerControls />}
           {!noProject && (
             <button
               class="btn primary"

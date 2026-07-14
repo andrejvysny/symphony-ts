@@ -89,6 +89,7 @@ function fakeSource(): DashboardSource {
       usage_limits: true,
       order: true,
       activeProject: true,
+      dev_server: false,
     }),
     listProjects: vi.fn().mockResolvedValue({
       projects: [
@@ -123,6 +124,9 @@ function fakeSource(): DashboardSource {
     }),
     removeProject: vi.fn().mockResolvedValue({ removed: true }),
     closeProject: vi.fn().mockResolvedValue({ closed: true }),
+    devServerStatus: () => ({ configured: false, running: false }),
+    startDevServer: vi.fn().mockResolvedValue({ started: false, reason: 'not_configured' }),
+    stopDevServer: vi.fn().mockResolvedValue({ stopped: false }),
     getSettings: () => ({
       agent: {
         backend: 'claude-sdk',
@@ -538,6 +542,7 @@ describe('dashboard server', () => {
       usage_limits: true,
       order: true,
       activeProject: true,
+      dev_server: false,
     });
     expect((await app.inject({ method: 'POST', url: '/api/v1/capabilities' })).statusCode).toBe(
       405,

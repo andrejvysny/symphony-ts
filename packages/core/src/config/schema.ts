@@ -38,6 +38,19 @@ export const trackerSchema = z
   .strict();
 
 /**
+ * A per-project local dev-server the dashboard can start/stop as an operator convenience.
+ * `start` runs via `bash -lc`; `stop` (optional) is a custom stop command, else the started
+ * process group is killed; `url` (optional) backs the dashboard's "Open" button.
+ */
+export const devServerSchema = z
+  .object({
+    start: z.string().min(1),
+    stop: z.string().optional(),
+    url: z.string().optional(),
+  })
+  .strict();
+
+/**
  * A registered project the dashboard can switch between. A project = a `project_id` (its dir key
  * under the file store's `data_root`) plus its own git repo folder. The *active* project is the one
  * whose `project_id`/`repo` currently sit in `tracker`/`workspace`; this list is the registry the
@@ -59,6 +72,13 @@ export const projectEntrySchema = z
     config_dir: z.string().optional(),
     /** Per-project extra environment for the agent process (overrides `agent.env` per key). */
     env: z.record(z.string(), z.string()).optional(),
+    /**
+     * Optional local dev-server the dashboard can start/stop for this project (e.g. `npm run dev`).
+     * `start` is the launch command (run via `bash -lc`); `stop` an optional custom stop command
+     * (absent → the process group is killed); `url` an optional address the dashboard exposes an
+     * "Open" button for (e.g. `http://localhost:5173`). Not the agent — purely an operator convenience.
+     */
+    dev_server: devServerSchema.optional(),
   })
   .strict();
 
@@ -316,6 +336,7 @@ export const configSchema = z
 export type ParsedConfig = z.infer<typeof configSchema>;
 export type TrackerConfig = z.infer<typeof trackerSchema>;
 export type ProjectEntry = z.infer<typeof projectEntrySchema>;
+export type DevServerConfig = z.infer<typeof devServerSchema>;
 export type AgentConfig = z.infer<typeof agentSchema>;
 export type PlanConfig = z.infer<typeof planSchema>;
 export type OrderConfig = z.infer<typeof orderSchema>;

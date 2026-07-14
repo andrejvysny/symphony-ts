@@ -16,12 +16,23 @@ export interface PromptContext {
   attempt: number | null;
 }
 
+/** Optional injectables for {@link PromptBuilder}. */
+export interface PromptBuilderOptions {
+  /**
+   * Resolve an issue attachment's asset URL to an absolute on-disk path (or null if it can't be).
+   * When provided, {@link PromptBuilder.build} appends the local paths of image attachments so the
+   * agent can open them with its Read tool (Symphony runs locally; the dashboard URL isn't fetchable).
+   */
+  resolveAttachmentPath?: (url: string) => string | null;
+}
+
 export class PromptBuilder {
   private readonly engine: Liquid;
   private readonly template: string;
   private readonly states: PromptStateNames;
+  private readonly resolveAttachmentPath?: (url: string) => string | null;
 
-  constructor(promptBody: string, states?: Partial<PromptStateNames>) {
+  constructor(promptBody: string, states?: Partial<PromptStateNames>, opts?: PromptBuilderOptions) {
     // Strict: unknown variables and filters MUST fail rendering (SPEC §5.4).
     this.engine = new Liquid({ strictVariables: true, strictFilters: true });
     this.template = promptBody.trim().length > 0 ? promptBody : DEFAULT_PROMPT;
@@ -30,6 +41,7 @@ export class PromptBuilder {
       review: states?.review || DEFAULT_PROMPT_STATE_NAMES.review,
       inProgress: states?.inProgress || DEFAULT_PROMPT_STATE_NAMES.inProgress,
     };
+    if (opts?.resolveAttachmentPath) this.resolveAttachmentPath = opts.resolveAttachmentPath;
   }
 
   build(issue: NormalizedIssue, attempt: number | null): string {
@@ -39,6 +51,8 @@ export class PromptBuilder {
     } catch (e) {
       throw new ConfigError(`prompt render failed: ${(e as Error).message}`);
     }
+    const attach = this.attachmentBlock(issue);
+    if (attach) body = `${body}\n\n${attach}`;
     // If this ticket was planned and the operator approved the plan, append it so the implementation
     // agent follows the agreed approach instead of re-deriving one (plan mode → execution handoff).
     const plan = issue.plan;
@@ -46,6 +60,21 @@ export class PromptBuilder {
       return `${body}\n\n---\n\nAn operator-approved implementation plan for this ticket follows. Follow it; deviate only with good reason, and note why in your summary comment.\n\n${plan.markdown.trim()}`;
     }
     return body;
+  }
+
+  /**
+   * List the local file paths of the issue's attachments (usually pasted/uploaded screenshots) so the
+   * agent can Read them for visual context. Returns '' when there's no resolver or no attachments.
+   */
+  private attachmentBlock(issue: NormalizedIssue): string {
+    const resolve = this.resolveAttachmentPath;
+    if (!resolve || !issue.attachments?.length) return '';
+    const paths = issue.attachments
+      .map((a) => ({ title: a.title, path: resolve(a.url) }))
+      .filter((a): a is { title: string; path: string } => a.path !== null);
+    if (paths.length === 0) return '';
+    const lines = paths.map((a) => `- ${a.path}${a.title ? ` (${a.title})` : ''}`);
+    return `This ticket has ${paths.length} attached file(s) on the local disk (usually screenshots). Open them with the Read tool for visual context:\n${lines.join('\n')}`;
   }
 
   /**

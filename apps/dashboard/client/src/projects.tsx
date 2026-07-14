@@ -251,6 +251,12 @@ export function ManageProjectsModal(props: {
     value: string;
   } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [devEdit, setDevEdit] = useState<{
+    id: string;
+    start: string;
+    stop: string;
+    url: string;
+  } | null>(null);
 
   const run = async (id: string, fn: () => Promise<unknown>) => {
     setBusy(id);
@@ -279,6 +285,17 @@ export function ManageProjectsModal(props: {
           ? { config_dir: value }
           : { name: value };
     await run(id, () => api.updateProject(id, patch));
+  };
+
+  const saveDevEdit = async () => {
+    if (!devEdit) return;
+    const { id, start, stop, url } = devEdit;
+    setDevEdit(null);
+    // Empty `start` clears the dev-server config; otherwise persist the trimmed fields.
+    const dev = start.trim()
+      ? { start: start.trim(), stop: stop.trim() || undefined, url: url.trim() || undefined }
+      : null;
+    await run(id, () => api.updateProject(id, { dev_server: dev }));
   };
 
   return (
@@ -355,6 +372,46 @@ export function ManageProjectsModal(props: {
                         <span class="pm-warn">re-points the live workspace — restarts agents</span>
                       )}
                     </div>
+                  ) : devEdit && devEdit.id === p.project_id ? (
+                    <div class="pm-edit pm-dev-edit" data-test="pm-dev-edit">
+                      <input
+                        autofocus
+                        data-test="pm-dev-start"
+                        value={devEdit.start}
+                        placeholder="Start command, e.g. npm run dev (blank = remove)"
+                        onInput={(e) =>
+                          setDevEdit({ ...devEdit, start: (e.target as HTMLInputElement).value })
+                        }
+                      />
+                      <input
+                        data-test="pm-dev-stop"
+                        value={devEdit.stop}
+                        placeholder="Stop command (optional; blank = kill process)"
+                        onInput={(e) =>
+                          setDevEdit({ ...devEdit, stop: (e.target as HTMLInputElement).value })
+                        }
+                      />
+                      <input
+                        data-test="pm-dev-url"
+                        value={devEdit.url}
+                        placeholder="URL (optional), e.g. http://localhost:5173"
+                        onInput={(e) =>
+                          setDevEdit({ ...devEdit, url: (e.target as HTMLInputElement).value })
+                        }
+                      />
+                      <div class="pm-dev-actions">
+                        <button
+                          class="btn primary sm"
+                          disabled={rowBusy}
+                          onClick={() => void saveDevEdit()}
+                        >
+                          Save
+                        </button>
+                        <button class="btn ghost sm" onClick={() => setDevEdit(null)}>
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
                   ) : (
                     <>
                       <div class="pm-sub">
@@ -363,6 +420,12 @@ export function ManageProjectsModal(props: {
                       {p.config_dir && (
                         <div class="pm-sub" data-test="pm-account" title="CLAUDE_CONFIG_DIR">
                           account: {p.config_dir}
+                        </div>
+                      )}
+                      {p.dev_server && (
+                        <div class="pm-sub" data-test="pm-dev" title="Dashboard Start/Stop command">
+                          dev: {p.dev_server.start}
+                          {p.dev_server.url ? ` → ${p.dev_server.url}` : ''}
                         </div>
                       )}
                     </>
@@ -427,6 +490,22 @@ export function ManageProjectsModal(props: {
                           }
                         >
                           Account
+                        </button>
+                        <button
+                          class="btn ghost sm"
+                          data-test="pm-dev-server"
+                          disabled={rowBusy}
+                          title="Configure a local dev-server the dashboard can Start/Stop"
+                          onClick={() =>
+                            setDevEdit({
+                              id: p.project_id,
+                              start: p.dev_server?.start ?? '',
+                              stop: p.dev_server?.stop ?? '',
+                              url: p.dev_server?.url ?? '',
+                            })
+                          }
+                        >
+                          Dev server
                         </button>
                         {confirmRemove === p.project_id ? (
                           <span class="pm-confirm" data-test="pm-confirm-remove">

@@ -637,6 +637,29 @@ export class FileStore {
   }
 }
 
+/**
+ * Map a dashboard-served upload URL (`/api/v1/uploads/<projectKey>/<uuid>/<file>`) back to the
+ * absolute on-disk path under `<dataRoot>/projects/<projectKey>/uploads/<uuid>/<file>`. Returns null
+ * for non-upload URLs or any path that escapes the uploads dir (traversal guard). The inverse of
+ * {@link FileStore.writeUpload}; used to hand agents a readable local path for pasted screenshots.
+ */
+export function uploadUrlToDiskPath(dataRoot: string, assetUrl: string): string | null {
+  const m = /^\/api\/v1\/uploads\/([^/]+)\/(.+)$/.exec(assetUrl);
+  if (!m) return null;
+  const projectKey = decodeURIComponent(m[1]!);
+  const rest = m[2]!
+    .split('/')
+    .map((s) => decodeURIComponent(s))
+    .join('/');
+  if (projectKey.includes('/') || projectKey.includes('\\') || projectKey.includes('..'))
+    return null;
+  const base = path.join(dataRoot, 'projects', projectKey, 'uploads');
+  const abs = path.resolve(base, rest);
+  const rel = path.relative(base, abs);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  return abs;
+}
+
 /** List the project keys that have a directory under `<dataRoot>/projects/`. */
 export async function listProjectKeys(dataRoot: string): Promise<string[]> {
   try {

@@ -701,6 +701,28 @@ export function createDashboardServer(source: DashboardSource): FastifyInstance 
     source.unblock(req.params.issueId),
   );
 
+  // ---- dev server ----
+  app.get('/api/v1/dev-server', async () => source.devServerStatus());
+  app.route({ method: [...OTHER_METHODS], url: '/api/v1/dev-server', handler: methodNotAllowed });
+  app.post('/api/v1/dev-server/start', async (_req, reply) => {
+    try {
+      return reply.code(200).send(await source.startDevServer());
+    } catch (e) {
+      return reply
+        .code(502)
+        .send({ error: { code: 'dev_server_start_failed', message: (e as Error).message } });
+    }
+  });
+  app.post('/api/v1/dev-server/stop', async (_req, reply) => {
+    try {
+      return reply.code(200).send(await source.stopDevServer());
+    } catch (e) {
+      return reply
+        .code(502)
+        .send({ error: { code: 'dev_server_stop_failed', message: (e as Error).message } });
+    }
+  });
+
   // ---- live logs (SSE) ----
   app.get<{ Params: { issueId: string } }>('/api/v1/sessions/:issueId/logs', (req, reply) => {
     reply.hijack();

@@ -21,6 +21,7 @@ export {
   type WorkspaceConfig,
   type HooksConfig,
   type ServerConfig,
+  type DevServerConfig,
 } from './config/schema.js';
 export {
   parseConfig,
@@ -37,8 +38,18 @@ export { WORKFLOW_TEMPLATE } from './config/workflow-template.js';
 export { loadWorkflowFile, parseWorkflowFile, type LoadedWorkflow } from './workflow/loader.js';
 export { WorkflowStore, type WorkflowSnapshot } from './workflow/store.js';
 
+// dev-server
+export {
+  DevServerManager,
+  defaultDevServerSpawner,
+  type DevServerStatus,
+  type DevServerConfigInput,
+  type DevServerSpawner,
+  type DevProcessHandle,
+} from './dev-server/manager.js';
+
 // prompt
-export { PromptBuilder, type PromptContext } from './prompt/builder.js';
+export { PromptBuilder, type PromptContext, type PromptBuilderOptions } from './prompt/builder.js';
 export {
   buildAgentSystemPrompt,
   DEFAULT_AGENT_SYSTEM_PROMPT,

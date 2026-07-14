@@ -328,6 +328,19 @@ body {
   animation: sym-caret 1.1s step-end infinite;
 }
 
+/* dev-server top-bar controls */
+.devserver {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.devserver .ds-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--muted-2);
+}
+
 /* tabs */
 .tabs {
   display: flex;
@@ -2132,6 +2145,18 @@ body.resizing-x {
 }
 .pm-edit input {
   width: 220px;
+}
+.pm-dev-edit {
+  flex-direction: column;
+  align-items: stretch;
+}
+.pm-dev-edit input {
+  width: 320px;
+  max-width: 100%;
+}
+.pm-dev-actions {
+  display: flex;
+  gap: 6px;
 }
 .pm-warn {
   font-size: 10.5px;

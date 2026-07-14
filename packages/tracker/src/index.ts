@@ -36,6 +36,7 @@ export {
   type StoreMeta,
   listProjectKeys,
   scaffoldProject,
+  uploadUrlToDiskPath,
 } from './file/store.js';
 export {
   makeFileSemanticTools,

@@ -35,6 +35,7 @@ import {
   supportsIssueWriter,
   supportsOrderStore,
   supportsPlanStore,
+  uploadUrlToDiskPath,
 } from '@symphony/tracker';
 import type { SymphonyConfig } from '../config/resolve.js';
 import { dispatchPreflight } from '../config/validate.js';
@@ -112,6 +113,11 @@ export class Orchestrator {
   private readonly now: () => number;
   private promptBuilder: PromptBuilder;
   private config: SymphonyConfig;
+  /** Resolve an attachment asset URL to a local disk path so the agent can Read pasted screenshots. */
+  private readonly resolveAttachmentPath = (url: string): string | null => {
+    const dr = this.config.tracker.data_root;
+    return dr ? uploadUrlToDiskPath(dr, url) : null;
+  };
   private mcpConfig: McpConfig | undefined;
   private readonly stopIntents = new Map<string, StopIntent>();
   /** Operator-terminated issues held back from re-dispatch until moved/resumed. */
@@ -144,10 +150,14 @@ export class Orchestrator {
     this.now = deps.now ?? (() => Date.now());
     this.promptBuilder =
       deps.promptBuilder ??
-      new PromptBuilder('', {
-        review: deps.config.tracker.review_state,
-        inProgress: deps.config.tracker.in_progress_state,
-      });
+      new PromptBuilder(
+        '',
+        {
+          review: deps.config.tracker.review_state,
+          inProgress: deps.config.tracker.in_progress_state,
+        },
+        { resolveAttachmentPath: this.resolveAttachmentPath },
+      );
     this.mcpConfig = deps.mcpConfig;
   }
 
@@ -1879,10 +1889,14 @@ export class Orchestrator {
         ...(cur.workspace.repo !== undefined ? { repo: cur.workspace.repo } : {}),
       },
     };
-    this.promptBuilder = new PromptBuilder(next.promptBody, {
-      review: this.config.tracker.review_state,
-      inProgress: this.config.tracker.in_progress_state,
-    });
+    this.promptBuilder = new PromptBuilder(
+      next.promptBody,
+      {
+        review: this.config.tracker.review_state,
+        inProgress: this.config.tracker.in_progress_state,
+      },
+      { resolveAttachmentPath: this.resolveAttachmentPath },
+    );
   }
 
   // ---- dispatch decisions ----

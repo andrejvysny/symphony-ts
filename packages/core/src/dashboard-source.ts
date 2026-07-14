@@ -25,7 +25,8 @@ import {
   type LabelInfo,
 } from '@symphony/tracker';
 import { resolveAgentEnv } from './config/agent-env.js';
-import type { ProjectEntry } from './config/schema.js';
+import type { DevServerConfig, ProjectEntry } from './config/schema.js';
+import type { DevServerManager, DevServerStatus } from './dev-server/manager.js';
 import type { WorkflowStore } from './workflow/store.js';
 import { sanitizeIdentifier } from './workspace/path-safety.js';
 import type {
@@ -170,6 +171,8 @@ export interface ProjectDTO {
   active: boolean;
   /** Per-project Claude account (CLAUDE_CONFIG_DIR); null when it inherits the global default. */
   config_dir: string | null;
+  /** Optional local dev-server the dashboard can start/stop; null when not configured. */
+  dev_server: { start: string; stop: string | null; url: string | null } | null;
 }
 
 export interface ProjectsDTO {
@@ -197,6 +200,8 @@ export interface UpdateProjectInput {
   config_dir?: string;
   /** Advanced: replace the per-project agent env; empty object clears it. */
   env?: Record<string, string>;
+  /** Configure the local dev-server; null clears it. `start` is required when setting. */
+  dev_server?: { start: string; stop?: string; url?: string } | null;
 }
 
 /** Runtime preferences exposed by the settings screen (curated subset of the config). */
@@ -264,6 +269,8 @@ export interface DashboardSource {
     order: boolean;
     /** Whether a project is currently active; false → the dashboard shows a create/open prompt. */
     activeProject: boolean;
+    /** Whether the active project has a dev-server `start` command configured. */
+    dev_server: boolean;
   };
   listProjects(): Promise<ProjectsDTO>;
   switchProject(projectId: string): Promise<{ switched: boolean }>;
@@ -294,6 +301,13 @@ export interface DashboardSource {
   addAttachment(issueId: string, file: CreateTicketFile): Promise<{ url: string; title: string }>;
   /** Remove one attachment (by asset url) from an issue. */
   removeAttachment(issueId: string, url: string): Promise<{ removed: boolean }>;
+  // ---- dev server ----
+  /** Current state of the active project's dev-server process. */
+  devServerStatus(): DevServerStatus;
+  /** Start the active project's configured dev-server command. */
+  startDevServer(): Promise<{ started: boolean; reason?: string }>;
+  /** Stop the running dev-server (custom stop command or process-group kill). */
+  stopDevServer(): Promise<{ stopped: boolean }>;
   listSessions(): SessionInfo[];
   terminate(issueId: string): Promise<{ terminated: boolean }>;
   terminateAll(): Promise<{ terminated: number }>;
@@ -383,6 +397,8 @@ function slugify(name: string): string {
 export interface DashboardSourceOptions {
   /** Override the Claude usage-limit fetcher (defaults to the real `oauth/usage` call). */
   fetchUsageLimits?: () => Promise<ClaudeUsageLimits>;
+  /** The dev-server process manager (from the CLI). Absent → dev-server ops are unavailable. */
+  devServer?: DevServerManager;
 }
 
 /** Cache TTL for the undocumented usage-limit fetch — one poll per window, not per client request. */
@@ -418,6 +434,24 @@ export function buildDashboardSource(
     return store;
   }
 
+  /** The active project's dev-server config + the cwd/env to launch it in, or null if none. */
+  function activeDevServer(): {
+    cfg: DevServerConfig;
+    cwd: string;
+    env: Record<string, string>;
+  } | null {
+    const cfg = orchestrator.currentConfig();
+    const active = activeProjectId(cfg);
+    if (!active) return null;
+    const entry = cfg.projects.find((p) => p.project_id === active);
+    const dev = entry?.dev_server;
+    if (!dev?.start) return null;
+    // Run in the live workspace repo (resolved absolute for the active project); fall back to the
+    // registry repo path.
+    const cwd = cfg.workspace.repo ?? expandHome(entry?.repo) ?? process.cwd();
+    return { cfg: dev, cwd, env: entry?.env ?? {} };
+  }
+
   return {
     snapshot: () => orchestrator.snapshot(),
     runtimeInfo: () => orchestrator.runtimeInfo(),
@@ -437,6 +471,7 @@ export function buildDashboardSource(
         order:
           cfg.order.enabled && cfg.agent.backend === 'claude-sdk' && supportsOrderStore(tracker),
         activeProject: !!activeProjectId(cfg),
+        dev_server: !!opts.devServer && !!activeDevServer()?.cfg.start,
       };
     },
     async getUsageLimits(): Promise<ClaudeUsageLimits> {
@@ -449,6 +484,21 @@ export function buildDashboardSource(
       const value = await fetchUsageLimits();
       usageLimitsCache = { at: now, value };
       return value;
+    },
+    // ---- dev server ----
+    devServerStatus: (): DevServerStatus => {
+      if (!opts.devServer) return { configured: false, running: false };
+      return opts.devServer.status(!!activeDevServer());
+    },
+    async startDevServer(): Promise<{ started: boolean; reason?: string }> {
+      if (!opts.devServer) return { started: false, reason: 'unavailable' };
+      const active = activeDevServer();
+      if (!active) return { started: false, reason: 'not_configured' };
+      return opts.devServer.start(active.cfg, { cwd: active.cwd, env: active.env });
+    },
+    async stopDevServer(): Promise<{ stopped: boolean }> {
+      if (!opts.devServer) return { stopped: false };
+      return opts.devServer.stop();
     },
     listSessions: () => orchestrator.listSessions(),
     terminate: (id) => orchestrator.terminate(id),
@@ -494,6 +544,13 @@ export function buildDashboardSource(
           registered: true,
           active: p.project_id === active,
           config_dir: p.config_dir ?? null,
+          dev_server: p.dev_server
+            ? {
+                start: p.dev_server.start,
+                stop: p.dev_server.stop ?? null,
+                url: p.dev_server.url ?? null,
+              }
+            : null,
         });
       }
       // Surface any scaffolded-but-unregistered project dirs under the file store's data_root.
@@ -509,6 +566,7 @@ export function buildDashboardSource(
             registered: false,
             active: key === active,
             config_dir: null,
+            dev_server: null,
           });
         }
       }
@@ -522,6 +580,7 @@ export function buildDashboardSource(
           registered: false,
           active: true,
           config_dir: cfg.agent.config_dir ?? null,
+          dev_server: null,
         });
       }
       return { projects: [...byId.values()], active_project_id: active };
@@ -540,6 +599,8 @@ export function buildDashboardSource(
         workspace['repo'] = entry.repo;
       };
       const next = st.composeConfig(mutate); // validate before any teardown
+      // The running dev-server (if any) belongs to the project we're leaving — stop it first.
+      if (opts.devServer?.isRunning()) await opts.devServer.stop();
       const res = await orchestrator.switchProject(next); // atomic; throws on bad repo
       await st.persist(mutate); // commit only after the live switch succeeds
       return res;
@@ -604,6 +665,7 @@ export function buildDashboardSource(
         registered: true,
         active: false,
         config_dir: input.config_dir ?? null,
+        dev_server: null,
       };
     },
 
@@ -631,6 +693,18 @@ export function buildDashboardSource(
             if (Object.keys(input.env).length === 0) delete p['env'];
             else p['env'] = input.env;
           }
+          // dev_server: null clears it; an object with a non-empty `start` sets it.
+          if (input.dev_server !== undefined) {
+            if (input.dev_server === null || !input.dev_server.start.trim()) delete p['dev_server'];
+            else {
+              const d = input.dev_server;
+              p['dev_server'] = {
+                start: d.start.trim(),
+                ...(d.stop && d.stop.trim() ? { stop: d.stop.trim() } : {}),
+                ...(d.url && d.url.trim() ? { url: d.url.trim() } : {}),
+              };
+            }
+          }
         }
         raw['projects'] = list;
         // Re-pointing the ACTIVE project must also move the live workspace.repo so the switch re-inits there.
@@ -647,6 +721,10 @@ export function buildDashboardSource(
         const snap = await st.persist(mutate);
         orchestrator.applyConfig(snap.config);
       }
+      // Changing/clearing the active project's dev-server config under a running process would leave a
+      // stale handle — stop it so the operator restarts with the new command.
+      if (projectId === active && input.dev_server !== undefined && opts.devServer?.isRunning())
+        await opts.devServer.stop();
       const repo = input.repo ?? entry.repo;
       const nextConfigDir =
         input.config_dir !== undefined
@@ -654,6 +732,22 @@ export function buildDashboardSource(
             ? null
             : input.config_dir
           : (entry.config_dir ?? null);
+      const nextDev: ProjectDTO['dev_server'] =
+        input.dev_server !== undefined
+          ? input.dev_server && input.dev_server.start.trim()
+            ? {
+                start: input.dev_server.start.trim(),
+                stop: input.dev_server.stop?.trim() || null,
+                url: input.dev_server.url?.trim() || null,
+              }
+            : null
+          : entry.dev_server
+            ? {
+                start: entry.dev_server.start,
+                stop: entry.dev_server.stop ?? null,
+                url: entry.dev_server.url ?? null,
+              }
+            : null;
       return {
         project_id: projectId,
         name: input.name ?? entry.name,
@@ -663,6 +757,7 @@ export function buildDashboardSource(
         registered: true,
         active: projectId === active,
         config_dir: nextConfigDir,
+        dev_server: nextDev,
       };
     },
 

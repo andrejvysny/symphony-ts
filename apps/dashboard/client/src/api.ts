@@ -310,6 +310,20 @@ export interface Capabilities {
   order: boolean;
   /** A project is active; false → the dashboard shows the create/open prompt instead of the board. */
   activeProject: boolean;
+  /** The active project has a dev-server `start` command → show the top-bar dev-server controls. */
+  dev_server: boolean;
+}
+
+/** State of the active project's local dev-server process (from GET /api/v1/dev-server). */
+export interface DevServerStatus {
+  configured: boolean;
+  running: boolean;
+  pid?: number;
+  url?: string;
+  command?: string;
+  startedAt?: number;
+  lastExitCode?: number | null;
+  lastError?: string;
 }
 
 /** One Claude subscription usage window (5h / weekly), percent consumed + reset time. */
@@ -339,6 +353,8 @@ export interface ProjectDTO {
   active: boolean;
   /** Per-project Claude account (CLAUDE_CONFIG_DIR); null → inherits the global default. */
   config_dir: string | null;
+  /** Local dev-server the dashboard can start/stop; null when not configured. */
+  dev_server: { start: string; stop: string | null; url: string | null } | null;
 }
 export interface ProjectsDTO {
   projects: ProjectDTO[];
@@ -424,7 +440,12 @@ export const api = {
     }).then((r) => jsonOrThrow<ProjectDTO>(r)),
   updateProject: (
     projectId: string,
-    patch: { name?: string; repo?: string; config_dir?: string },
+    patch: {
+      name?: string;
+      repo?: string;
+      config_dir?: string;
+      dev_server?: { start: string; stop?: string; url?: string } | null;
+    },
   ) =>
     fetch(`/api/v1/projects/${encodeURIComponent(projectId)}`, {
       method: 'PATCH',
@@ -438,6 +459,15 @@ export const api = {
   closeProject: () =>
     fetch('/api/v1/projects/close', { method: 'POST' }).then((r) =>
       jsonOrThrow<{ closed: boolean }>(r),
+    ),
+  devServerStatus: () => fetch('/api/v1/dev-server').then((r) => jsonOrThrow<DevServerStatus>(r)),
+  startDevServer: () =>
+    fetch('/api/v1/dev-server/start', { method: 'POST' }).then((r) =>
+      jsonOrThrow<{ started: boolean; reason?: string }>(r),
+    ),
+  stopDevServer: () =>
+    fetch('/api/v1/dev-server/stop', { method: 'POST' }).then((r) =>
+      jsonOrThrow<{ stopped: boolean }>(r),
     ),
   settings: () => fetch('/api/v1/settings').then((r) => jsonOrThrow<SettingsDTO>(r)),
   updateSettings: (patch: SettingsPatch) =>

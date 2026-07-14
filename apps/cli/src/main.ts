@@ -9,6 +9,7 @@ import {
   buildMcpConfig,
   buildTracker,
   buildWorkspaceManager,
+  DevServerManager,
   hasActiveProject,
   createLogger,
   type InstanceLock,
@@ -24,6 +25,7 @@ import {
 } from '@symphony/core';
 import { startDashboard } from '@symphony/dashboard';
 import { FileTracker, makeFileSemanticTools, supportsIssueCreation } from '@symphony/tracker';
+import { openBrowser } from './open-browser.js';
 
 // Single source of truth for the printed version: the published package.json shipped next to this
 // bundle (dist/main.js → ../package.json). Reading it at runtime avoids a hand-maintained constant
@@ -220,9 +222,11 @@ async function runOrchestrator(args: Args): Promise<void> {
   const port = typeof portFlag === 'string' ? Number(portFlag) : (config.server?.port ?? undefined);
   if (typeof portFlag === 'string' && !(Number.isInteger(port) && port! >= 0 && port! <= 65535))
     logger.warn({ port: portFlag }, 'ignoring invalid --port (expected an integer 0–65535)');
+  // Per-project dev-server (Start/Stop button). Owned here so it can be killed on shutdown.
+  const devServer = new DevServerManager();
   let dashboard: Awaited<ReturnType<typeof startDashboard>> | undefined;
   if (port !== undefined && Number.isInteger(port) && port >= 0 && port <= 65535) {
-    dashboard = await startDashboard(buildDashboardSource(orchestrator, store), {
+    dashboard = await startDashboard(buildDashboardSource(orchestrator, store, { devServer }), {
       port,
       host: config.server?.host ?? '127.0.0.1',
       onNonLoopback: (h) =>
@@ -231,10 +235,11 @@ async function runOrchestrator(args: Args): Promise<void> {
           'dashboard bound to a non-loopback host and has NO auth — exposed to the network',
         ),
     });
-    logger.info(
-      { port: dashboard.port },
-      `dashboard at http://${config.server?.host ?? '127.0.0.1'}:${dashboard.port}/`,
-    );
+    const url = `http://${config.server?.host ?? '127.0.0.1'}:${dashboard.port}/`;
+    logger.info({ port: dashboard.port }, `dashboard at ${url}`);
+    if (args.flags.has('open')) openBrowser(url);
+  } else if (args.flags.has('open')) {
+    logger.warn({}, '--open ignored: the dashboard is not running (pass --port <n>)');
   }
 
   let stopping = false;
@@ -243,6 +248,7 @@ async function runOrchestrator(args: Args): Promise<void> {
     stopping = true;
     logger.info({}, 'shutting down');
     store.stop();
+    await devServer.stop(); // kill the dev-server process group (no-op if not running)
     if (dashboard) await dashboard.close();
     if (bridge) await bridge.close();
     await orchestrator.stop();
@@ -267,6 +273,7 @@ Usage:
 
 Options:
   --port <n>      Start the observability dashboard + JSON API on this port
+  --open          Open the dashboard in your browser on startup (requires --port)
   --logs-root <d> Dir for raw tmux session logs (default: <tmpdir>/symphony_logs)
   --json-logs     Emit structured JSON logs instead of pretty logs
   --workflow <p>  Path to WORKFLOW.md (default: ./WORKFLOW.md)
