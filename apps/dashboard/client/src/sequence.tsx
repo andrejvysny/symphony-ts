@@ -34,7 +34,12 @@ const STEPS: Array<{ key: 'analyzing' | 'review'; label: string; num: string }> 
 
 /** A run is still resumable (not yet a terminal artifact state) — the tab reopens it on load. */
 function isLiveRun(o: OrderDTO): boolean {
-  return o.status === 'ordering' || o.status === 'awaiting_input' || o.status === 'ready';
+  return (
+    o.status === 'queued' ||
+    o.status === 'ordering' ||
+    o.status === 'awaiting_input' ||
+    o.status === 'ready'
+  );
 }
 
 export function SequenceView(props: {
@@ -97,7 +102,13 @@ export function SequenceView(props: {
         .catch(() => undefined);
     void tick();
     const id = setInterval(() => {
-      if (order && order.status !== 'ordering' && order.status !== 'awaiting_input') return;
+      if (
+        order &&
+        order.status !== 'queued' &&
+        order.status !== 'ordering' &&
+        order.status !== 'awaiting_input'
+      )
+        return;
       void tick();
     }, 1500);
     return () => {
@@ -315,6 +326,24 @@ export function SequenceView(props: {
                   }
                 >
                   Submit answers
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Queued — waiting for a free planning slot */}
+          {order.status === 'queued' && (
+            <div class="seq-panel">
+              <div class="seq-analyzing">
+                Queued — this ordering will start as soon as a planning slot frees.
+              </div>
+              <div class="seq-foot">
+                <button
+                  class="btn ghost"
+                  disabled={busy}
+                  onClick={() => void act(() => api.cancelOrder(order.runId))}
+                >
+                  Cancel
                 </button>
               </div>
             </div>
