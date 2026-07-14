@@ -188,6 +188,8 @@ export interface CreateProjectInput {
   config_dir?: string;
   /** Advanced escape hatch: extra agent env (tokens, etc.). Usually set via WORKFLOW.md. */
   env?: Record<string, string>;
+  /** Optional local dev-server the dashboard can Start/Stop (`start` required; `stop`/`url` optional). */
+  dev_server?: { start: string; stop?: string; url?: string };
 }
 
 /** Operator edits to a registered project from the manage-projects modal. */
@@ -628,6 +630,7 @@ export function buildDashboardSource(
         identifier: input.identifier,
         ...(input.config_dir ? { config_dir: input.config_dir } : {}),
         ...(input.env && Object.keys(input.env).length > 0 ? { env: input.env } : {}),
+        ...(input.dev_server ? { dev_server: input.dev_server } : {}),
       };
       const mutate = (raw: Record<string, unknown>): void => {
         const list = Array.isArray(raw['projects']) ? (raw['projects'] as unknown[]) : [];
@@ -665,7 +668,13 @@ export function buildDashboardSource(
         registered: true,
         active: false,
         config_dir: input.config_dir ?? null,
-        dev_server: null,
+        dev_server: input.dev_server
+          ? {
+              start: input.dev_server.start,
+              stop: input.dev_server.stop ?? null,
+              url: input.dev_server.url ?? null,
+            }
+          : null,
       };
     },
 

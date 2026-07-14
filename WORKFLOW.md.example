@@ -39,6 +39,10 @@ projects:
   #                                    # project's agent runs use. (A shell alias like `claude-personal`
   #                                    # can't be spawned — the account is chosen by this env var.)
   #   env: { ANTHROPIC_API_KEY: $BE_KEY }  # advanced: extra agent env (escape hatch), overrides agent.env
+  #   dev_server:               # optional local dev server the dashboard can Start/Stop from the top bar
+  #     start: npm run dev      # required launch command (run via `bash -lc`)
+  #     stop: docker compose down   # optional custom stop (absent → the started process group is killed)
+  #     url: http://localhost:5173  # optional address the "Open ↗" button points at once it's running
 
 polling:
   interval_ms: 5000

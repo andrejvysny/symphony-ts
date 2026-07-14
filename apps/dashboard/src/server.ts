@@ -35,6 +35,24 @@ const isEffort = (v: unknown): v is Effort =>
 // Allowed ticket types (kept in sync with the client's ISSUE_TYPES). '' clears the type.
 const ISSUE_TYPES: readonly string[] = ['bug', 'feature', 'task', 'enhancement', 'chore', 'docs'];
 
+type DevServerPatch = { start: string; stop?: string; url?: string };
+/**
+ * Normalize an untrusted `dev_server` body field. `null` → clear (only meaningful on update);
+ * an object with a string `start` → the config (the source validates the rest); anything else →
+ * `undefined` (field absent/invalid, leave the project's dev_server untouched).
+ */
+function parseDevServer(v: unknown): DevServerPatch | null | undefined {
+  if (v === null) return null;
+  if (!v || typeof v !== 'object') return undefined;
+  const o = v as Record<string, unknown>;
+  if (typeof o['start'] !== 'string') return undefined;
+  return {
+    start: o['start'],
+    ...(typeof o['stop'] === 'string' ? { stop: o['stop'] } : {}),
+    ...(typeof o['url'] === 'string' ? { url: o['url'] } : {}),
+  };
+}
+
 const UPLOAD_CONTENT_TYPES: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -156,6 +174,7 @@ export function createDashboardServer(source: DashboardSource): FastifyInstance 
     if (!b.name || !b.identifier || !b.repo) {
       return reply.code(400).send({ error: { code: 'missing_fields' } });
     }
+    const dev = parseDevServer(b.dev_server);
     try {
       const created = await source.createProject({
         name: b.name,
@@ -165,6 +184,7 @@ export function createDashboardServer(source: DashboardSource): FastifyInstance 
           ? { config_dir: b.config_dir.trim() }
           : {}),
         ...(b.env && typeof b.env === 'object' ? { env: b.env } : {}),
+        ...(dev ? { dev_server: dev } : {}),
       });
       return reply.code(201).send(created);
     } catch (e) {
@@ -211,6 +231,9 @@ export function createDashboardServer(source: DashboardSource): FastifyInstance 
       // config_dir: a string (incl. '' to clear the per-project account) is a valid edit.
       if (typeof b.config_dir === 'string') input.config_dir = b.config_dir.trim();
       if (b.env && typeof b.env === 'object') input.env = b.env;
+      // dev_server: null clears; an object with a string `start` sets it. undefined = leave as-is.
+      const dev = parseDevServer(b.dev_server);
+      if (dev !== undefined) input.dev_server = dev;
       if (Object.keys(input).length === 0) {
         return reply.code(400).send({ error: { code: 'empty_patch' } });
       }

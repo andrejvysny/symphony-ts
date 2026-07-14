@@ -432,7 +432,13 @@ export const api = {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ projectId }),
     }).then((r) => jsonOrThrow<{ switched: boolean }>(r)),
-  createProject: (input: { name: string; identifier: string; repo: string; config_dir?: string }) =>
+  createProject: (input: {
+    name: string;
+    identifier: string;
+    repo: string;
+    config_dir?: string;
+    dev_server?: { start: string; stop?: string; url?: string };
+  }) =>
     fetch('/api/v1/projects', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

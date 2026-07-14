@@ -771,4 +771,51 @@ describe('dashboard server', () => {
     expect(source.removeProject).toHaveBeenCalledWith('p2');
     await app.close();
   });
+
+  it('forwards dev_server through the project update route (set + clear)', async () => {
+    const source = fakeSource();
+    const app = createDashboardServer(source);
+    // A dev-server-only edit must NOT be rejected as empty_patch and must reach the source.
+    const set = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/projects/p1',
+      payload: { dev_server: { start: 'npm run dev', url: 'http://localhost:5173' } },
+    });
+    expect(set.statusCode).toBe(200);
+    expect(source.updateProject).toHaveBeenCalledWith('p1', {
+      dev_server: { start: 'npm run dev', url: 'http://localhost:5173' },
+    });
+    // null clears the configured dev server.
+    const clear = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/projects/p1',
+      payload: { dev_server: null },
+    });
+    expect(clear.statusCode).toBe(200);
+    expect(source.updateProject).toHaveBeenLastCalledWith('p1', { dev_server: null });
+    await app.close();
+  });
+
+  it('forwards dev_server when creating a project', async () => {
+    const source = fakeSource();
+    const app = createDashboardServer(source);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/projects',
+      payload: {
+        name: 'Beta',
+        identifier: 'BET',
+        repo: '~/code/beta',
+        dev_server: { start: 'pnpm dev', url: 'http://localhost:3000' },
+      },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(source.createProject).toHaveBeenCalledWith({
+      name: 'Beta',
+      identifier: 'BET',
+      repo: '~/code/beta',
+      dev_server: { start: 'pnpm dev', url: 'http://localhost:3000' },
+    });
+    await app.close();
+  });
 });

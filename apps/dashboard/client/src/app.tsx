@@ -42,6 +42,8 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showNewProject, setShowNewProject] = useState(false);
   const [showManageProjects, setShowManageProjects] = useState(false);
+  // When set, the manage-projects modal opens straight into this project's dev-server editor.
+  const [manageDevEditId, setManageDevEditId] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -279,6 +281,19 @@ export function App() {
             )}
           </div>
           {!noProject && caps?.dev_server && <DevServerControls />}
+          {!noProject && caps?.projects && !caps?.dev_server && (
+            <button
+              class="btn ghost sm"
+              data-test="dev-server-setup"
+              title="Configure a local dev server to Start/Stop from here"
+              onClick={() => {
+                setManageDevEditId(activeProjectId);
+                setShowManageProjects(true);
+              }}
+            >
+              + Dev server
+            </button>
+          )}
           {!noProject && (
             <button
               class="btn primary"
@@ -437,18 +452,33 @@ export function App() {
       {showManageProjects && (
         <ManageProjectsModal
           projects={projects}
-          onClose={() => setShowManageProjects(false)}
-          onChanged={() => void refreshProjects()}
+          {...(manageDevEditId ? { initialDevEditId: manageDevEditId } : {})}
+          onClose={() => {
+            setShowManageProjects(false);
+            setManageDevEditId(null);
+          }}
+          onChanged={() => {
+            // Refresh projects AND capabilities: configuring/clearing dev_server flips
+            // caps.dev_server, which gates the top-bar Start/Stop/Open controls.
+            void refreshProjects();
+            void api
+              .capabilities()
+              .then(setCaps)
+              .catch(() => undefined);
+          }}
           onSwitch={(id) => {
             setShowManageProjects(false);
+            setManageDevEditId(null);
             void switchProject(id);
           }}
           onAdd={() => {
             setShowManageProjects(false);
+            setManageDevEditId(null);
             setShowNewProject(true);
           }}
           onCloseProject={() => {
             setShowManageProjects(false);
+            setManageDevEditId(null);
             void closeActiveProject();
           }}
         />

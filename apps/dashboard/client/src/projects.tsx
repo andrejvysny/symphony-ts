@@ -131,6 +131,8 @@ export function CreateProjectModal(props: {
   const [idEdited, setIdEdited] = useState(false);
   const [repo, setRepo] = useState('');
   const [configDir, setConfigDir] = useState('');
+  const [devStart, setDevStart] = useState('');
+  const [devUrl, setDevUrl] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -152,6 +154,14 @@ export function CreateProjectModal(props: {
         identifier: identifier.trim(),
         repo: repo.trim(),
         ...(configDir.trim() ? { config_dir: configDir.trim() } : {}),
+        ...(devStart.trim()
+          ? {
+              dev_server: {
+                start: devStart.trim(),
+                ...(devUrl.trim() ? { url: devUrl.trim() } : {}),
+              },
+            }
+          : {}),
       });
       props.onCreated(created);
     } catch (e) {
@@ -214,6 +224,33 @@ export function CreateProjectModal(props: {
             login/subscription it uses. Leave blank to use the default account.
           </span>
         </label>
+        <label class="field">
+          <span>Dev server start command (optional)</span>
+          <input
+            data-test="project-dev-start"
+            placeholder="npm run dev"
+            value={devStart}
+            onInput={(e) => setDevStart((e.target as HTMLInputElement).value)}
+          />
+          <span class="field-hint">
+            A local dev server the dashboard can Start/Stop from the top bar. Leave blank to skip
+            (configurable later via Manage projects).
+          </span>
+        </label>
+        {devStart.trim() && (
+          <label class="field">
+            <span>Dev server URL (optional)</span>
+            <input
+              data-test="project-dev-url"
+              placeholder="http://localhost:5173"
+              value={devUrl}
+              onInput={(e) => setDevUrl((e.target as HTMLInputElement).value)}
+            />
+            <span class="field-hint">
+              Backs the "Open ↗" button once the dev server is running.
+            </span>
+          </label>
+        )}
         <div class="modal-actions">
           <button class="btn ghost sm" onClick={props.onClose}>
             Cancel
@@ -241,6 +278,8 @@ export function ManageProjectsModal(props: {
   onAdd: () => void;
   /** Detach the active project (no project active → dashboard shows the create/open prompt). */
   onCloseProject: () => void;
+  /** When set, open straight into this project's dev-server editor (from the header CTA). */
+  initialDevEditId?: string;
 }) {
   const hasActive = props.projects.some((p) => p.active);
   const [busy, setBusy] = useState<string | null>(null);
@@ -257,6 +296,21 @@ export function ManageProjectsModal(props: {
     stop: string;
     url: string;
   } | null>(null);
+
+  // Header CTA path: open directly into the target project's dev-server editor (once, on mount).
+  useEffect(() => {
+    const id = props.initialDevEditId;
+    if (!id) return;
+    const p = props.projects.find((x) => x.project_id === id);
+    if (p)
+      setDevEdit({
+        id: p.project_id,
+        start: p.dev_server?.start ?? '',
+        stop: p.dev_server?.stop ?? '',
+        url: p.dev_server?.url ?? '',
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const run = async (id: string, fn: () => Promise<unknown>) => {
     setBusy(id);
