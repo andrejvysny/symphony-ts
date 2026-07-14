@@ -1,5 +1,6 @@
-import type { NormalizedIssue } from '@symphony/shared';
-import type { IssueComment } from '../tracker.js';
+import type { IssueComplexity, NormalizedIssue } from '@symphony/shared';
+import { COMPLEXITY_ORDER, TRACKER_ESCALATE_PROTOCOL } from '@symphony/shared';
+import type { EscalateResult, IssueComment } from '../tracker.js';
 
 /** A tool executor: validated input → `{ success, output }` (output is a JSON string). */
 export interface ToolResult {
@@ -8,11 +9,13 @@ export interface ToolResult {
 }
 export type TrackerExecutor = (input: unknown) => Promise<ToolResult>;
 
-/** The three purpose-built tracker tools the agent uses to drive an issue's lifecycle. */
+/** The purpose-built tracker tools the agent uses to drive an issue's lifecycle. `escalate` is
+ * present only when the caller supplies an escalation floor (claude-sdk implementation runs). */
 export interface SemanticTools {
   getTask: TrackerExecutor;
   updateStatus: TrackerExecutor;
   addComment: TrackerExecutor;
+  escalate?: TrackerExecutor;
 }
 
 /** The minimal read+write surface the semantic tools need; {@link FileTracker} satisfies it. */
@@ -21,23 +24,21 @@ export interface FileSemanticTarget {
   fetchComments(id: string): Promise<IssueComment[]>;
   updateIssueState(id: string, state: string): Promise<void>;
   addComment(id: string, body: string): Promise<void>;
+  escalateComplexity(
+    id: string,
+    to: IssueComplexity,
+    floor: IssueComplexity,
+  ): Promise<EscalateResult>;
 }
 
-/* Agent-facing tool descriptions (what / when / what it does NOT do). Tracker-neutral so they hold
- * for any tracker backend. Shared by the in-process SDK MCP server and the stdio bridge client. */
-export const TRACKER_GET_TASK_DESCRIPTION =
-  'Read the full current state of one issue by id: its title, description, current workflow status, ' +
-  'and existing comments. Use it first, before any update, to ground yourself in the issue’s live ' +
-  'state. It only reads — it does not modify the issue, and it does not return other issues or attachments.';
-
-export const TRACKER_UPDATE_STATUS_DESCRIPTION =
-  'Set one issue’s workflow status by id. Use it after reading the issue, and only when the target ' +
-  'status differs from the current one. It does not post a comment or change the description.';
-
-export const TRACKER_ADD_COMMENT_DESCRIPTION =
-  'Post one comment to an issue by id. Use it to record your plan on pickup and your evidence-backed ' +
-  'summary on completion (what changed, the verification commands you ran and their result, and the ' +
-  'commit SHA). It does not change the status.';
+// Agent-facing tool descriptions live in @symphony/shared (single source for both tool surfaces);
+// re-exported here for back-compat with existing importers.
+export {
+  TRACKER_GET_TASK_DESCRIPTION,
+  TRACKER_UPDATE_STATUS_DESCRIPTION,
+  TRACKER_ADD_COMMENT_DESCRIPTION,
+  TRACKER_ESCALATE_DESCRIPTION,
+} from '@symphony/shared';
 
 /** Safe issue id: letters/digits with `-`/`_`; rejects slashes, dots, and encoded separators. */
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -54,8 +55,18 @@ function fail(error: string): ToolResult {
   return { success: false, output: JSON.stringify({ error }) };
 }
 
+/** Options for {@link makeFileSemanticTools}. */
+export interface FileSemanticToolsOptions {
+  /**
+   * Enables the `escalate` executor with this as the effective rating for issues without an
+   * explicit `complexity` (the configured `agent.default_profile`). Omit to build without it
+   * (plan/order runs, CLI-backend bridge).
+   */
+  escalationFloor?: IssueComplexity;
+}
+
 /**
- * Build the three semantic tracker executors over a local file-backed tracker. `updateStatus` is
+ * Build the semantic tracker executors over a local file-backed tracker. `updateStatus` is
  * validated against the agent's settable states (`allowedStates`) and is idempotent when the issue
  * is already at the target. Every executor validates `task_id` and returns instructive error
  * strings the model can recover from.
@@ -63,6 +74,7 @@ function fail(error: string): ToolResult {
 export function makeFileSemanticTools(
   target: FileSemanticTarget,
   allowedStates: string[] = [],
+  opts: FileSemanticToolsOptions = {},
 ): SemanticTools {
   const allowed = new Set(allowedStates);
 
@@ -126,5 +138,31 @@ export function makeFileSemanticTools(
     }
   };
 
-  return { getTask, updateStatus, addComment };
+  const floor = opts.escalationFloor;
+  if (floor === undefined) return { getTask, updateStatus, addComment };
+
+  const escalate: TrackerExecutor = async (input) => {
+    const o = asObject(input);
+    const taskId = o['task_id'];
+    const to = o['to'];
+    if (typeof taskId !== 'string' || !ID_RE.test(taskId))
+      return fail('task_id must be a valid issue id (letters, digits, "-", "_")');
+    if (typeof to !== 'string' || !COMPLEXITY_ORDER.includes(to as IssueComplexity))
+      return fail(`to must be one of: ${COMPLEXITY_ORDER.join(', ')}`);
+    try {
+      const issue = await target.getIssue(taskId);
+      if (!issue) return fail(`issue ${taskId} was not found in this project`);
+      const result = await target.escalateComplexity(taskId, to as IssueComplexity, floor);
+      if (!result.escalated)
+        return fail(
+          `complexity is already "${result.effective}" — escalation is upward-only ` +
+            '(simple < standard < complex); continue at the current rating',
+        );
+      return ok({ task_id: taskId, complexity: to, instructions: TRACKER_ESCALATE_PROTOCOL });
+    } catch (e) {
+      return fail((e as Error).message);
+    }
+  };
+
+  return { getTask, updateStatus, addComment, escalate };
 }

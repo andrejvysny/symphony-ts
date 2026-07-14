@@ -1,8 +1,17 @@
-import type { IssuePlan, IssueStateRef, NormalizedIssue, OrderRun } from '@symphony/shared';
+import type {
+  IssueComplexity,
+  IssuePlan,
+  IssueStateRef,
+  NormalizedIssue,
+  OrderRun,
+} from '@symphony/shared';
+import { COMPLEXITY_ORDER } from '@symphony/shared';
 import type {
   ActivityReader,
   BoardReader,
+  ComplexityWriter,
   CreateIssueInput,
+  EscalateResult,
   IssueActivity,
   IssueComment,
   IssueCreator,
@@ -89,7 +98,8 @@ export class FileTracker
     IssueRemover,
     ActivityReader,
     PlanStore,
-    OrderStore
+    OrderStore,
+    ComplexityWriter
 {
   readonly kind = 'file';
   readonly store: FileStore;
@@ -143,6 +153,7 @@ export class FileTracker
         : {}),
       ...(s.model !== undefined ? { model: s.model } : {}),
       ...(s.effort !== undefined ? { effort: s.effort } : {}),
+      ...(s.complexity !== undefined ? { complexity: s.complexity } : {}),
       // Map usage explicitly: zod's `.optional()` widens costUsd to `number | undefined`, which
       // exactOptionalPropertyTypes rejects for IssueUsage's `costUsd?: number` when spread directly.
       ...(s.usage !== undefined
@@ -152,6 +163,12 @@ export class FileTracker
               outputTokens: s.usage.outputTokens,
               totalTokens: s.usage.totalTokens,
               updatedAt: s.usage.updatedAt,
+              ...(s.usage.cacheReadTokens !== undefined
+                ? { cacheReadTokens: s.usage.cacheReadTokens }
+                : {}),
+              ...(s.usage.cacheCreationTokens !== undefined
+                ? { cacheCreationTokens: s.usage.cacheCreationTokens }
+                : {}),
               ...(s.usage.costUsd !== undefined ? { costUsd: s.usage.costUsd } : {}),
             },
           }
@@ -190,6 +207,10 @@ export class FileTracker
       if (issue) out.push({ id: issue.id, identifier: issue.identifier, state: issue.state });
     }
     return out;
+  }
+
+  async fetchIssueById(id: string): Promise<NormalizedIssue | null> {
+    return this.getIssue(id);
   }
 
   // ---- BoardReader ----
@@ -266,6 +287,14 @@ export class FileTracker
           changes.push(activity('effort', issue.effort ?? null, nextEffort ?? null));
           if (nextEffort === undefined) delete next.effort;
           else next.effort = nextEffort;
+        }
+      }
+      if (patch.complexity !== undefined) {
+        const nextComplexity = patch.complexity ?? undefined;
+        if (nextComplexity !== issue.complexity) {
+          changes.push(activity('complexity', issue.complexity ?? null, nextComplexity ?? null));
+          if (nextComplexity === undefined) delete next.complexity;
+          else next.complexity = nextComplexity;
         }
       }
       // Usage is an orchestrator-written metadata field, not an operator edit — persist it
@@ -374,6 +403,7 @@ export class FileTracker
       updatedAt: ts,
       ...(input.model !== undefined ? { model: input.model } : {}),
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
+      ...(input.complexity !== undefined ? { complexity: input.complexity } : {}),
     };
     await this.store.putNewIssue(issue);
     await this.store.appendActivity(id, {
@@ -390,6 +420,42 @@ export class FileTracker
   async getIssue(id: string): Promise<NormalizedIssue | null> {
     const s = await this.store.readIssue(id);
     return s ? FileTracker.toNormalized(s) : null;
+  }
+
+  // ---- ComplexityWriter ----
+  // Both writes are single mutateIssue calls (one locked read-modify-write under the store's
+  // per-file mutex), so a concurrent operator edit is never overwritten by a stale read.
+  async escalateComplexity(
+    issueId: string,
+    to: IssueComplexity,
+    floor: IssueComplexity,
+  ): Promise<EscalateResult> {
+    let result: EscalateResult = { escalated: false, effective: floor };
+    let prev: IssueComplexity | null = null;
+    await this.store.mutateIssue(issueId, (issue) => {
+      const effective = (issue.complexity ?? floor) as IssueComplexity;
+      if (COMPLEXITY_ORDER.indexOf(to) <= COMPLEXITY_ORDER.indexOf(effective)) {
+        result = { escalated: false, effective };
+        return issue; // no-op: upward-only, nothing written
+      }
+      prev = issue.complexity ?? null;
+      result = { escalated: true, effective: to };
+      return { ...issue, complexity: to, updatedAt: now() };
+    });
+    if (result.escalated)
+      await this.store.appendActivity(issueId, activity('complexity', prev, to));
+    return result;
+  }
+
+  async setComplexityIfUnset(issueId: string, complexity: IssueComplexity): Promise<boolean> {
+    let applied = false;
+    await this.store.mutateIssue(issueId, (issue) => {
+      if (issue.complexity !== undefined) return issue;
+      applied = true;
+      return { ...issue, complexity, updatedAt: now() };
+    });
+    if (applied) await this.store.appendActivity(issueId, activity('complexity', null, complexity));
+    return applied;
   }
 
   // ---- PlanStore ----

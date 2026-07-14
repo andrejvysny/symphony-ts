@@ -340,6 +340,33 @@ describe('dashboard server', () => {
     await app.close();
   });
 
+  it('accepts a valid complexity edit, null clears it, invalid values 400', async () => {
+    const source = fakeSource();
+    const app = createDashboardServer(source);
+    const ok = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/issues/i1',
+      payload: { complexity: 'complex' },
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(source.updateIssue).toHaveBeenCalledWith('i1', { complexity: 'complex' });
+    const cleared = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/issues/i1',
+      payload: { complexity: null },
+    });
+    expect(cleared.statusCode).toBe(200);
+    expect(source.updateIssue).toHaveBeenLastCalledWith('i1', { complexity: null });
+    const bad = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/issues/i1',
+      payload: { complexity: 'huge' },
+    });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json().error.code).toBe('invalid_complexity');
+    await app.close();
+  });
+
   it('exposes enriched session signals', async () => {
     const app = createDashboardServer(fakeSource());
     const res = await app.inject({ method: 'GET', url: '/api/v1/sessions' });

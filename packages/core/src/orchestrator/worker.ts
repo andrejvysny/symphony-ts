@@ -103,10 +103,23 @@ export async function runWorker(deps: WorkerDeps, ctx: WorkerContext): Promise<W
 
   // Seed from a carried-over session so turn 1 resumes the agent's prior CLI session.
   let sessionId: string | undefined = ctx.resumeSessionId;
+  // Live issue snapshot, refreshed per re-prompt turn so a mid-run `tracker_escalate` (or an
+  // operator edit) re-resolves the profile — each turn is a NEW backend query, so effort and the
+  // verification contract CAN change between turns even on a resumed session.
+  let currentIssue = ctx.issue;
   try {
     for (let turn = 1; turn <= maxTurns; turn++) {
       if (ctx.signal.aborted) return { kind: 'aborted' };
       assertCwdIsWorkspace(ws.path, ws.path);
+
+      if (turn > 1) {
+        try {
+          const fresh = await tracker.fetchIssueById(issue.id);
+          if (fresh) currentIssue = fresh;
+        } catch {
+          // keep the previous snapshot — the post-turn state re-check still guards correctness
+        }
+      }
 
       // Full delegation prompt ONLY on a cold turn 1. A resumed session (resume-on-failure /
       // continuation re-dispatch / warm restart) already carries the full task in its history —
@@ -114,19 +127,31 @@ export async function runWorker(deps: WorkerDeps, ctx: WorkerContext): Promise<W
       // on sideEffectSeen, so the session provably received the original delegation.
       let prompt: string;
       if (turn === 1 && sessionId === undefined) {
-        prompt = promptBuilder.build(issue, ctx.attempt);
+        prompt = promptBuilder.build(currentIssue, ctx.attempt);
       } else {
         const contCtx: { branch?: string; gitStatus?: string } = {};
         if (ws.branch) contCtx.branch = ws.branch;
         const gs = await gitStatusSummary(ws.path);
         if (gs !== undefined) contCtx.gitStatus = gs;
-        prompt = promptBuilder.continuation(issue, contCtx);
+        prompt = promptBuilder.continuation(currentIssue, contCtx);
       }
 
       const persistLog = config.agent.persist_run_log !== false;
       const auditPath = path.join(config.logs_root, issue.identifier, String(turn), 'events.jsonl');
       if (persistLog)
         await mkdir(path.dirname(auditPath), { recursive: true }).catch(() => undefined);
+
+      // Complexity-profile routing is claude-sdk-only: claude-cli consumes systemPrompt/maxTurns
+      // and codex/opencode consume model from RunOptions, so generic routing would change CLI
+      // behavior — and the light variant's escalation clause must never reach a backend without
+      // the tracker_escalate tool. Non-SDK backends keep the flat issue > agent resolution.
+      const sdkBackend = config.agent.backend === 'claude-sdk';
+      const complexity = currentIssue.complexity ?? config.agent.default_profile;
+      const profile = sdkBackend ? config.agent.profiles[complexity] : undefined;
+      const model = currentIssue.model ?? profile?.model ?? config.agent.model;
+      const effort = currentIssue.effort ?? profile?.effort ?? config.agent.effort;
+      const maxAgentSteps = profile?.max_agent_steps ?? config.agent.max_agent_steps;
+      const verification = profile?.verification ?? 'full';
 
       const runOpts: RunOptions = {
         prompt,
@@ -140,24 +165,23 @@ export async function runWorker(deps: WorkerDeps, ctx: WorkerContext): Promise<W
         streamPartialMessages: config.agent.stream_partial_messages,
         systemPrompt:
           config.agent.system_prompt ??
-          buildAgentSystemPrompt({
-            review: config.tracker.review_state,
-            inProgress: config.tracker.in_progress_state,
-          }),
+          buildAgentSystemPrompt(
+            {
+              review: config.tracker.review_state,
+              inProgress: config.tracker.in_progress_state,
+            },
+            { verification },
+          ),
         issueRef: { id: issue.id, identifier: issue.identifier, title: issue.title },
       };
-      if (config.agent.model !== undefined) runOpts.model = config.agent.model;
-      if (config.agent.effort !== undefined) runOpts.effort = config.agent.effort;
-      // Per-task overrides (set on the ticket) win over the global agent config.
-      if (issue.model !== undefined) runOpts.model = issue.model;
-      if (issue.effort !== undefined) runOpts.effort = issue.effort;
+      if (model !== undefined) runOpts.model = model;
+      if (effort !== undefined) runOpts.effort = effort;
       if (config.agent.thinking !== undefined) runOpts.thinking = config.agent.thinking;
       if (config.agent.max_budget_usd !== undefined)
         runOpts.maxBudgetUsd = config.agent.max_budget_usd;
       // The agent's own internal step budget (SDK maxTurns). Left unset by default = uncapped, so a
       // single delegation runs to completion; bound only when the operator configures it.
-      if (config.agent.max_agent_steps !== undefined)
-        runOpts.maxTurns = config.agent.max_agent_steps;
+      if (maxAgentSteps !== undefined) runOpts.maxTurns = maxAgentSteps;
       if (config.agent.allowed_tools !== undefined)
         runOpts.allowedTools = config.agent.allowed_tools;
       if (config.agent.disallowed_tools !== undefined)
@@ -174,6 +198,23 @@ export async function runWorker(deps: WorkerDeps, ctx: WorkerContext): Promise<W
           sessionName: `symphony-${issue.identifier}`,
           logDir: path.join(config.logs_root, issue.identifier, String(turn)),
         };
+      }
+
+      // Structured routing record: the audit log otherwise carries only backend events, so
+      // nothing would prove which profile/effort/prompt variant a run actually used.
+      if (persistLog) {
+        const dispatchRecord = {
+          type: 'dispatch',
+          turn,
+          profile: complexity,
+          verification,
+          resolvedModel: model ?? null,
+          resolvedEffort: effort ?? null,
+          maxAgentSteps: maxAgentSteps ?? null,
+          promptVariant: config.agent.system_prompt !== undefined ? 'custom' : verification,
+          systemPromptChars: runOpts.systemPrompt?.length ?? 0,
+        };
+        await appendFile(auditPath, `${JSON.stringify(dispatchRecord)}\n`).catch(() => undefined);
       }
 
       let turnResult: RunResult | undefined;

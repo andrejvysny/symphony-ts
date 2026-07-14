@@ -250,6 +250,7 @@ export function PlanModal(props: {
               {plan && (
                 <span class="plan-meta-mono">
                   {props.meta?.backend ?? 'claude-sdk'} · rev {plan.revision}
+                  {plan.suggestedComplexity ? ` · rates it ${plan.suggestedComplexity}` : ''}
                 </span>
               )}
               <button class="iconbtn" data-test="plan-close" onClick={props.onClose}>
@@ -405,6 +406,7 @@ export function PlanModal(props: {
                   <div class="plan-doc-inner">
                     <div class="plan-doc-meta">
                       rev {plan!.revision} · {props.meta?.backend ?? 'claude-sdk'}
+                      {plan!.suggestedComplexity ? ` · rates it ${plan!.suggestedComplexity}` : ''}
                       {plan!.updatedAt ? ` · updated ${relTime(plan!.updatedAt)}` : ''}
                       {plan!.editedByUser ? ' · edited by you' : ''}
                       {comments.length > 0

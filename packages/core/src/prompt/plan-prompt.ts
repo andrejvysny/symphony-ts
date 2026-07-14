@@ -24,7 +24,7 @@ When a decision genuinely needs the human — ambiguous or contradictory require
 </questions>
 
 <deliverable>
-When the plan is complete, deliver it by calling symphony_submit_plan exactly once with the full plan as GitHub-flavored markdown, then stop. Structure it for a reader: a short summary, then ordered steps with the files involved, then verification. The operator will review, comment on, and edit the plan before approving it for implementation.
+When the plan is complete, deliver it by calling symphony_submit_plan exactly once with the full plan as GitHub-flavored markdown, then stop. Structure it for a reader: a short summary, then ordered steps with the files involved, then verification. Include your complexity rating in the call's complexity field — simple (small contained change), standard, or complex (multi-subsystem or design work) — so the implementation run is sized accordingly. The operator will review, comment on, and edit the plan before approving it for implementation.
 </deliverable>`;
 
 function issueHeader(issue: NormalizedIssue): string {

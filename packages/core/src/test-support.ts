@@ -24,6 +24,9 @@ export function makeIssue(partial: Partial<NormalizedIssue> & { id: string }): N
     createdAt: partial.createdAt ?? null,
     updatedAt: partial.updatedAt ?? null,
     ...(partial.rank !== undefined ? { rank: partial.rank } : {}),
+    ...(partial.model !== undefined ? { model: partial.model } : {}),
+    ...(partial.effort !== undefined ? { effort: partial.effort } : {}),
+    ...(partial.complexity !== undefined ? { complexity: partial.complexity } : {}),
   };
 }
 

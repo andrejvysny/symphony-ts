@@ -17,6 +17,7 @@ import type {
   Blocker,
   ErrorCategory,
   Hold,
+  IssueComplexity,
   IssuePlan,
   IssueUsage,
   NormalizedIssue,
@@ -32,6 +33,7 @@ import type {
 import {
   type Tracker,
   supportsBoard,
+  supportsComplexityWriter,
   supportsIssueWriter,
   supportsOrderStore,
   supportsPlanStore,
@@ -748,6 +750,19 @@ export class Orchestrator {
         status: 'approved',
         pendingAsk: null,
       }));
+      // Apply the planning agent's complexity suggestion — atomically, and only when the operator
+      // has not set an explicit rating (an operator-set complexity always wins).
+      const suggested = plan.suggestedComplexity;
+      if (suggested !== undefined && supportsComplexityWriter(this.tracker)) {
+        try {
+          await this.tracker.setComplexityIfUnset(issueId, suggested);
+        } catch (e) {
+          this.logger.warn(
+            { issue_id: issueId, error: String(e) },
+            'approve: applying suggested complexity failed',
+          );
+        }
+      }
       const target = this.config.tracker.active_states[0];
       if (target && supportsIssueWriter(this.tracker)) {
         try {
@@ -877,7 +892,8 @@ export class Orchestrator {
 
     const deps: PlanToolDeps = {
       ask: (questions) => this.onPlanAsk(issue.id, entry, questions),
-      submitPlan: (markdown) => this.onPlanSubmit(issue.id, entry, markdown),
+      submitPlan: (markdown, _summary, complexity) =>
+        this.onPlanSubmit(issue.id, entry, markdown, complexity),
     };
     entry.deps = deps;
     const planMcp: McpConfig = { sdkServers: () => buildPlanSdkMcpServer(deps) };
@@ -970,9 +986,13 @@ export class Orchestrator {
     issueId: string,
     entry: PlanRunEntry,
     markdown: string,
+    complexity?: IssueComplexity,
   ): Promise<string> {
     await this.persistPlan(issueId, (p) => {
-      const base = this.basePlan(p);
+      // The suggestion tracks the agent's LATEST submission (operator markdown edits never touch
+      // it); a revision that omits it drops the stale rating rather than carrying it forward.
+      const base = { ...this.basePlan(p) };
+      delete base.suggestedComplexity;
       return {
         ...base,
         status: 'ready',
@@ -980,6 +1000,7 @@ export class Orchestrator {
         editedByUser: false,
         pendingAsk: null,
         revision: base.revision + 1,
+        ...(complexity !== undefined ? { suggestedComplexity: complexity } : {}),
         // A revision can rewrite the text a comment was anchored to; drop those orphaned comments
         // silently (the anchor's exact quote no longer appears in the new plan).
         comments: base.comments.filter((c) => markdown.includes(c.anchor.exact)),
@@ -1897,6 +1918,11 @@ export class Orchestrator {
       },
       { resolveAttachmentPath: this.resolveAttachmentPath },
     );
+    // Rebuild the MCP config so the tool executors' captured config (settable states, the
+    // escalation floor = agent.default_profile) tracks the reload — the worker resolves profiles
+    // from the live config, and a stale executor floor would disagree with it. Runs only on an
+    // actual file change (reload() returned a new config), same factory switchProject uses.
+    if (this.mcpConfigFactory) this.mcpConfig = this.mcpConfigFactory(this.config);
   }
 
   // ---- dispatch decisions ----

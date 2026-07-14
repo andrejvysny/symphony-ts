@@ -1,4 +1,5 @@
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
+import type { IssueComplexity } from '@symphony/shared';
 import { z } from 'zod';
 
 /**
@@ -22,7 +23,7 @@ export interface PlanToolDeps {
   /** Ask the operator one or more questions at once; resolves to the answer text for the agent. */
   ask: (questions: AskQuestionInput[]) => Promise<string>;
   /** Record the finished plan markdown for operator review; resolves to an ack the agent reads. */
-  submitPlan: (markdown: string, summary?: string) => Promise<string>;
+  submitPlan: (markdown: string, summary?: string, complexity?: IssueComplexity) => Promise<string>;
 }
 
 export const ASK_DESCRIPTION =
@@ -103,9 +104,17 @@ export function buildPlanSdkMcpServer(deps: PlanToolDeps): Record<string, unknow
             .string()
             .describe('The full implementation plan as GitHub-flavored markdown.'),
           summary: z.string().optional().describe('Optional one-line summary of the plan.'),
+          complexity: z
+            .enum(['simple', 'standard', 'complex'])
+            .optional()
+            .describe(
+              "Your rating of this ticket's implementation complexity: simple (small contained " +
+                'change), standard, or complex (multi-subsystem or design work). The orchestrator ' +
+                'sizes the implementation run with it.',
+            ),
         },
         async (args) => {
-          const text = await deps.submitPlan(args.markdown, args.summary);
+          const text = await deps.submitPlan(args.markdown, args.summary, args.complexity);
           return { content: [{ type: 'text', text }], isError: false };
         },
       ),

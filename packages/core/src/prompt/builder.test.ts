@@ -23,6 +23,30 @@ describe('PromptBuilder', () => {
     expect(out).toContain('Add login');
   });
 
+  it('default template carries the tracker id, complexity, and guarded priority/labels', () => {
+    const b = new PromptBuilder('');
+    const bare = b.build(issue, null);
+    expect(bare).toContain('task_id to the tracker tools): 1'); // issue.id, not the identifier
+    expect(bare).toContain('Complexity: standard'); // unset rating renders the default
+    expect(bare).not.toContain('Priority:'); // guarded when unset
+    expect(bare).not.toContain('Labels:');
+    const rich = b.build(
+      makeIssue({ id: '2', priority: 1, labels: ['bug'], complexity: 'simple' }),
+      null,
+    );
+    expect(rich).toContain('Priority: 1');
+    expect(rich).toContain('Labels: bug');
+    expect(rich).toContain('Complexity: simple');
+    // Protocol text lives in the system prompt — the body must not restate it.
+    expect(bare).not.toContain('tracker_update_status');
+  });
+
+  it('renders {{ issue.complexity }} for issues stored before the field existed (strict)', () => {
+    const b = new PromptBuilder('c={{ issue.complexity }}');
+    expect(b.build(issue, null)).toBe('c=standard'); // no throw under strictVariables
+    expect(b.build({ ...issue, complexity: 'complex' }, null)).toBe('c=complex');
+  });
+
   it('fails on unknown variables (strict)', () => {
     const b = new PromptBuilder('{{ issue.nope.deep }}');
     expect(() => b.build(issue, null)).toThrow();
@@ -55,6 +79,8 @@ describe('PromptBuilder', () => {
     expect(out).toContain('Human Review');
     // The nudge must NOT pace the agent across turns.
     expect(out).not.toMatch(/turn \d+ of \d+/i);
+    // Claims in the summary must be grounded in tool results actually received.
+    expect(out).toContain('audit each claim');
   });
 
   it('renders configured state names into the continuation guidance', () => {

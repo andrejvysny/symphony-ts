@@ -19,6 +19,9 @@ export class NullTracker implements Tracker, BoardReader {
   async fetchIssueStatesByIds(): Promise<IssueStateRef[]> {
     return [];
   }
+  async fetchIssueById(): Promise<NormalizedIssue | null> {
+    return null;
+  }
 
   // ---- BoardReader (empty board so the dashboard's board fetch resolves instead of erroring) ----
   async fetchAllIssues(): Promise<NormalizedIssue[]> {

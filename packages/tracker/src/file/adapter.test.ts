@@ -251,6 +251,65 @@ describe('FileTracker', () => {
     expect((await t.fetchActivity(issue.id)).map((a) => a.field)).not.toContain('usage');
   });
 
+  it('round-trips prompt-cache token fields on usage (reload-safe)', async () => {
+    const t = make();
+    const issue = await t.createIssue({ title: 'x', stateName: 'Todo' });
+    await t.updateIssue(issue.id, {
+      usage: {
+        inputTokens: 10,
+        outputTokens: 5,
+        totalTokens: 15,
+        cacheReadTokens: 9000,
+        cacheCreationTokens: 300,
+        updatedAt: '2026-06-19T12:00:00.000Z',
+      },
+    });
+    const fresh = await make().fetchIssueById(issue.id); // fresh adapter = re-read from disk
+    expect(fresh?.usage?.cacheReadTokens).toBe(9000);
+    expect(fresh?.usage?.cacheCreationTokens).toBe(300);
+  });
+
+  it('creates, patches, clears, and reads back complexity (with activity)', async () => {
+    const t = make();
+    const created = await t.createIssue({ title: 'x', stateName: 'Todo', complexity: 'simple' });
+    expect(created.complexity).toBe('simple');
+    await t.updateIssue(created.id, { complexity: 'complex' });
+    expect((await t.fetchIssueById(created.id))?.complexity).toBe('complex');
+    expect((await t.fetchActivity(created.id)).some((a) => a.field === 'complexity')).toBe(true);
+    await t.updateIssue(created.id, { complexity: null });
+    expect((await t.fetchIssueById(created.id))?.complexity).toBeUndefined();
+  });
+
+  it('fetchIssueById returns the issue or null', async () => {
+    const t = make();
+    const issue = await t.createIssue({ title: 'x', stateName: 'Todo' });
+    expect((await t.fetchIssueById(issue.id))?.id).toBe(issue.id);
+    expect(await t.fetchIssueById('SYM-404')).toBeNull();
+  });
+
+  it('escalateComplexity is atomic + upward-only; setComplexityIfUnset never overwrites', async () => {
+    const t = make();
+    const issue = await t.createIssue({ title: 'x', stateName: 'Todo' });
+    // unset + floor simple → standard escalates
+    expect(await t.escalateComplexity(issue.id, 'standard', 'simple')).toEqual({
+      escalated: true,
+      effective: 'standard',
+    });
+    // downward attempt writes nothing
+    expect(await t.escalateComplexity(issue.id, 'simple', 'simple')).toEqual({
+      escalated: false,
+      effective: 'standard',
+    });
+    expect((await t.fetchIssueById(issue.id))?.complexity).toBe('standard');
+    // set-if-unset: already set → not applied
+    expect(await t.setComplexityIfUnset(issue.id, 'complex')).toBe(false);
+    expect((await t.fetchIssueById(issue.id))?.complexity).toBe('standard');
+    // fresh issue: applied once
+    const other = await t.createIssue({ title: 'y', stateName: 'Todo' });
+    expect(await t.setComplexityIfUnset(other.id, 'complex')).toBe(true);
+    expect((await t.fetchIssueById(other.id))?.complexity).toBe('complex');
+  });
+
   it('persists rank + blockedBy (silent), reads them back, and clears rank on null', async () => {
     const t = make({ backlogState: 'Backlog' });
     const issue = await t.createIssue({ title: 'x', stateName: 'Backlog' });

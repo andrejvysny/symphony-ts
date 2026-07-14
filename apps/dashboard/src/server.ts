@@ -32,6 +32,11 @@ type Effort = (typeof EFFORTS)[number];
 const isEffort = (v: unknown): v is Effort =>
   typeof v === 'string' && (EFFORTS as readonly string[]).includes(v);
 
+const COMPLEXITIES = ['simple', 'standard', 'complex'] as const;
+type Complexity = (typeof COMPLEXITIES)[number];
+const isComplexity = (v: unknown): v is Complexity =>
+  typeof v === 'string' && (COMPLEXITIES as readonly string[]).includes(v);
+
 // Allowed ticket types (kept in sync with the client's ISSUE_TYPES). '' clears the type.
 const ISSUE_TYPES: readonly string[] = ['bug', 'feature', 'task', 'enhancement', 'chore', 'docs'];
 
@@ -310,6 +315,11 @@ export function createDashboardServer(source: DashboardSource): FastifyInstance 
         return reply.code(400).send({ error: { code: 'invalid_effort' } });
       input.effort = fields['effort'];
     }
+    if (fields['complexity'] !== undefined && fields['complexity'] !== '') {
+      if (!isComplexity(fields['complexity']))
+        return reply.code(400).send({ error: { code: 'invalid_complexity' } });
+      input.complexity = fields['complexity'];
+    }
     try {
       const created = await source.createTicket(input);
       return reply.code(201).send(created);
@@ -360,6 +370,11 @@ export function createDashboardServer(source: DashboardSource): FastifyInstance 
         if (b.effort !== null && !isEffort(b.effort))
           return reply.code(400).send({ error: { code: 'invalid_effort' } });
         edit.effort = b.effort;
+      }
+      if (b.complexity !== undefined) {
+        if (b.complexity !== null && !isComplexity(b.complexity))
+          return reply.code(400).send({ error: { code: 'invalid_complexity' } });
+        edit.complexity = b.complexity;
       }
       if (Object.keys(edit).length === 0) {
         return reply.code(400).send({ error: { code: 'empty_edit' } });

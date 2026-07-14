@@ -77,10 +77,45 @@ describe('makeFileSemanticTools', () => {
       fetchComments: () => Promise.resolve([]),
       updateIssueState: () => Promise.resolve(),
       addComment: () => Promise.resolve(),
+      escalateComplexity: () => Promise.resolve({ escalated: false, effective: 'standard' }),
     };
     const { getTask } = makeFileSemanticTools(boom, allowed);
     const r = await getTask({ task_id: 'SYM-1' });
     expect(r.success).toBe(false);
     expect(parse(r.output)['error']).toBe('disk gone');
+  });
+
+  it('escalate is absent without a floor and present with one', async () => {
+    expect(makeFileSemanticTools(tracker, allowed).escalate).toBeUndefined();
+    expect(
+      makeFileSemanticTools(tracker, allowed, { escalationFloor: 'standard' }).escalate,
+    ).toBeDefined();
+  });
+
+  it('escalate raises the rating and returns the full-verification protocol', async () => {
+    const issue = await tracker.createIssue({ title: 'T', stateName: 'Todo' });
+    const tools = makeFileSemanticTools(tracker, allowed, { escalationFloor: 'standard' });
+    const r = await tools.escalate!({ task_id: issue.id, to: 'complex' });
+    expect(r.success).toBe(true);
+    const data = parse(r.output)['data'] as Record<string, unknown>;
+    expect(data['complexity']).toBe('complex');
+    expect(data['instructions']).toMatch(/full verification protocol/);
+    expect((await tracker.getIssue(issue.id))?.complexity).toBe('complex');
+  });
+
+  it('escalate is upward-only against the effective floor (unset rating)', async () => {
+    const issue = await tracker.createIssue({ title: 'T', stateName: 'Todo' });
+    // floor=complex: an unset issue is effectively complex → 'standard' would de-escalate
+    const tools = makeFileSemanticTools(tracker, allowed, { escalationFloor: 'complex' });
+    const r = await tools.escalate!({ task_id: issue.id, to: 'standard' });
+    expect(r.success).toBe(false);
+    expect(parse(r.output)['error']).toMatch(/upward-only/);
+    expect((await tracker.getIssue(issue.id))?.complexity).toBeUndefined(); // nothing written
+  });
+
+  it('escalate validates the target level and issue existence', async () => {
+    const tools = makeFileSemanticTools(tracker, allowed, { escalationFloor: 'simple' });
+    expect((await tools.escalate!({ task_id: 'SYM-1', to: 'extreme' })).success).toBe(false);
+    expect((await tools.escalate!({ task_id: 'SYM-99', to: 'complex' })).success).toBe(false);
   });
 });

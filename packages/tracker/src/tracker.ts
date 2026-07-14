@@ -2,6 +2,7 @@ import type {
   AgentEffort,
   Blocker,
   Hold,
+  IssueComplexity,
   IssuePlan,
   IssueStateRef,
   IssueUsage,
@@ -26,6 +27,13 @@ export interface Tracker {
 
   /** Current state for each id (used for active reconciliation). Missing ids are omitted. */
   fetchIssueStatesByIds(ids: string[]): Promise<IssueStateRef[]>;
+
+  /**
+   * One issue's full live snapshot by id, or null when it doesn't exist. Used by the worker at the
+   * top of each re-prompt turn so a mid-run change (e.g. an agent `tracker_escalate`) re-resolves
+   * the profile (complexity/effort/model/prompt) for the next turn.
+   */
+  fetchIssueById(id: string): Promise<NormalizedIssue | null>;
 }
 
 /**
@@ -61,6 +69,7 @@ export interface CreateIssueInput {
   /** Per-task agent overrides (fall back to global agent config). */
   model?: string;
   effort?: AgentEffort;
+  complexity?: IssueComplexity;
 }
 
 /** Optional write capability — used by the `ticket create` command and the dashboard. */
@@ -121,6 +130,8 @@ export interface IssuePatch {
   /** Per-task agent overrides; null clears back to the global agent config. */
   model?: string | null;
   effort?: AgentEffort | null;
+  /** Per-task complexity rating; null clears back to `agent.default_profile`. */
+  complexity?: IssueComplexity | null;
   /** Cumulative token/cost usage written by the orchestrator on worker exit. */
   usage?: IssueUsage;
   /** Durable dispatch-hold marker; null clears the hold. Orchestrator-written. */
@@ -167,6 +178,39 @@ export interface IssueRemover {
 export function supportsIssueRemoval(t: Tracker): t is Tracker & IssueRemover {
   const r = t as Partial<IssueRemover>;
   return typeof r.deleteIssue === 'function' && typeof r.detachFromIssue === 'function';
+}
+
+/** Outcome of an atomic {@link ComplexityWriter.escalateComplexity} attempt. */
+export interface EscalateResult {
+  /** True when the rating was raised and persisted. */
+  escalated: boolean;
+  /** The issue's effective rating after the attempt (`complexity ?? floor`). */
+  effective: IssueComplexity;
+}
+
+/**
+ * Atomic complexity writes, performed as ONE locked read-modify-write inside the store mutex so a
+ * concurrent operator edit is never lost. Separate get-then-update calls would race — the dashboard
+ * writes to the tracker outside the orchestrator's mutation queue.
+ */
+export interface ComplexityWriter {
+  /**
+   * Raise the issue's complexity to `to`, upward-only against the EFFECTIVE rating
+   * (`issue.complexity ?? floor`, where `floor` is the configured `agent.default_profile`).
+   * A sideways/downward attempt writes nothing and reports `escalated: false`.
+   */
+  escalateComplexity(
+    issueId: string,
+    to: IssueComplexity,
+    floor: IssueComplexity,
+  ): Promise<EscalateResult>;
+  /** Set the rating only when unset (plan-approval suggestion); returns whether it was applied. */
+  setComplexityIfUnset(issueId: string, complexity: IssueComplexity): Promise<boolean>;
+}
+
+export function supportsComplexityWriter(t: Tracker): t is Tracker & ComplexityWriter {
+  const c = t as Partial<ComplexityWriter>;
+  return typeof c.escalateComplexity === 'function' && typeof c.setComplexityIfUnset === 'function';
 }
 
 /**

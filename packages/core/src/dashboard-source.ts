@@ -6,6 +6,7 @@ import type { AgentEvent, ClaudeUsageLimits } from '@symphony/agent-backends';
 import { getClaudeUsageLimits, makeClaudeOAuthReader } from '@symphony/agent-backends';
 import type {
   AgentEffort,
+  IssueComplexity,
   IssuePlan,
   OrderRun,
   PlanStatus,
@@ -104,6 +105,7 @@ export interface IssueDetailDTO {
   /** Per-task agent overrides (null = inherit the global agent config). */
   model: string | null;
   effort: AgentEffort | null;
+  complexity: IssueComplexity | null;
   /** Token/cost usage for the task: live counts while running, else the persisted total; null when none. */
   usage: {
     input_tokens: number;
@@ -141,6 +143,7 @@ export interface CreateTicketInput {
   /** Per-task agent overrides (fall back to the global agent config). */
   model?: string;
   effort?: AgentEffort;
+  complexity?: IssueComplexity;
 }
 
 /** Operator edits from the dashboard ticket modal. `labels` are names (resolved to ids here). */
@@ -154,6 +157,7 @@ export interface IssueEditInput {
   /** Per-task agent overrides; null clears back to the global agent config. */
   model?: string | null;
   effort?: AgentEffort | null;
+  complexity?: IssueComplexity | null;
 }
 
 /** A switchable project for the dashboard's project switcher. */
@@ -974,6 +978,7 @@ export function buildDashboardSource(
         attachments: issue.attachments ?? [],
         model: issue.model ?? null,
         effort: issue.effort ?? null,
+        complexity: issue.complexity ?? null,
         usage,
         worktree_path: worktree && existsSync(worktree) ? worktree : null,
         plan: issue.plan ?? null,
@@ -998,6 +1003,7 @@ export function buildDashboardSource(
         ...(input.stateId !== undefined ? { stateId: input.stateId } : {}),
         ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.effort !== undefined ? { effort: input.effort } : {}),
+        ...(input.complexity !== undefined ? { complexity: input.complexity } : {}),
         ...(attachments.length ? { attachments } : {}),
       });
       // Proper attachment records in addition to the embedded markdown.
@@ -1034,6 +1040,7 @@ export function buildDashboardSource(
       }
       if (edit.model !== undefined) patch.model = edit.model;
       if (edit.effort !== undefined) patch.effort = edit.effort;
+      if (edit.complexity !== undefined) patch.complexity = edit.complexity;
       await tracker.updateIssue(issueId, patch);
     },
 

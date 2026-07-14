@@ -49,6 +49,8 @@ const usageSchema = z.object({
   inputTokens: z.number(),
   outputTokens: z.number(),
   totalTokens: z.number(),
+  cacheReadTokens: z.number().optional(),
+  cacheCreationTokens: z.number().optional(),
   costUsd: z.number().optional(),
   updatedAt: z.string(),
 });
@@ -107,6 +109,8 @@ const planSchema = z.object({
   qa: z.array(planAskSchema),
   comments: z.array(planCommentSchema),
   revision: z.number(),
+  /** Planning agent's complexity rating; applied on approval when the issue has none. */
+  suggestedComplexity: z.enum(['simple', 'standard', 'complex']).optional(),
   error: z.string().optional(),
   errorCategory: z.string().optional(),
   createdAt: z.string(),
@@ -133,6 +137,8 @@ const storedIssueSchema = z.object({
   /** Per-task agent overrides (fall back to global agent config when absent). */
   model: z.string().optional(),
   effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
+  /** Per-task complexity rating selecting the agent profile (absent → `agent.default_profile`). */
+  complexity: z.enum(['simple', 'standard', 'complex']).optional(),
   /** Cumulative token/cost usage accrued by the agent on this task (absent when none). */
   usage: usageSchema.optional(),
   /** Plan-mode artifact (generated plan + Q&A + comments); absent until a plan run starts. */

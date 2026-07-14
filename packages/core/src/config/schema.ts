@@ -126,6 +126,37 @@ export const agentBackendKinds = ['claude-sdk', 'claude-cli', 'codex-cli', 'open
 export const permissionModes = ['default', 'acceptEdits', 'bypassPermissions', 'plan'] as const;
 /** Claude settings layers the agent may inherit. `user` = host-global ~/.claude (non-hermetic). */
 export const settingSourceKinds = ['user', 'project', 'local'] as const;
+/** Per-ticket complexity ratings (profile keys). Order matters: escalation is upward-only. */
+export const complexityLevels = ['simple', 'standard', 'complex'] as const;
+/** Verification depth the system prompt mandates: targeted check vs full build+tests+lint+review. */
+export const verificationDepths = ['light', 'full'] as const;
+
+const effortEnum = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
+
+/**
+ * One complexity profile: the agent knobs a ticket's rating selects (claude-sdk backend only).
+ * Precedence per field: explicit per-ticket override (`issue.effort`/`issue.model`) > profile >
+ * global `agent.*` > model/SDK default.
+ */
+const profileSchema = (defaults: {
+  effort?: (typeof effortEnum)['options'][number];
+  verification: (typeof verificationDepths)[number];
+}) =>
+  z
+    .object({
+      /** Reasoning effort for tickets at this rating; omit to inherit `agent.effort`. */
+      effort:
+        defaults.effort !== undefined ? effortEnum.default(defaults.effort) : effortEnum.optional(),
+      /** Model for tickets at this rating; omit to inherit `agent.model`. */
+      model: z.string().optional(),
+      /** Verification depth rendered into the system prompt. */
+      verification: z.enum(verificationDepths).default(defaults.verification),
+      /** Agent step budget for this rating; omit to inherit `agent.max_agent_steps`. */
+      max_agent_steps: z.number().int().positive().optional(),
+    })
+    .strict();
+
+export type AgentProfile = z.infer<ReturnType<typeof profileSchema>>;
 
 export const agentSchema = z
   .object({
@@ -137,6 +168,22 @@ export const agentSchema = z
     effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
     /** Thinking mode (SDK `thinking`): `adaptive` (Claude decides depth) or `disabled`. */
     thinking: z.enum(['adaptive', 'disabled']).optional(),
+    /**
+     * Complexity → agent-knob routing (claude-sdk backend only; CLI backends keep the flat
+     * `agent.*` resolution). A ticket's `complexity` rating (or `default_profile` when unset)
+     * selects one profile: `simple` runs cheaper with a lighter verification contract; `complex`
+     * runs at `xhigh` effort; `standard` inherits the global knobs with full verification —
+     * so an unconfigured setup behaves exactly as before.
+     */
+    profiles: z
+      .object({
+        simple: profileSchema({ effort: 'medium', verification: 'light' }).prefault({}),
+        standard: profileSchema({ verification: 'full' }).prefault({}),
+        complex: profileSchema({ effort: 'xhigh', verification: 'full' }).prefault({}),
+      })
+      .prefault({}),
+    /** Profile applied to tickets without an explicit `complexity` rating. */
+    default_profile: z.enum(complexityLevels).default('standard'),
     max_budget_usd: z.number().positive().optional(),
     permission_mode: z.enum(permissionModes).default('bypassPermissions'),
     allowed_tools: z.array(z.string()).optional(),

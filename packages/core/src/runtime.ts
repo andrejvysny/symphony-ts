@@ -147,7 +147,12 @@ export function buildMcpConfig(config: SymphonyConfig): McpConfig | undefined {
   const allowedStates = allowedStatesOf(config);
   if (config.agent.backend === 'claude-sdk') {
     const tracker = new FileTracker(fileTrackerOptions(config));
-    const tools = makeFileSemanticTools(tracker, allowedStates);
+    // The escalation floor makes upward-only checks correct for unrated issues (effective rating =
+    // `complexity ?? default_profile`). SDK implementation runs only — the CLI stdio bridge below
+    // exposes exactly the three base tools.
+    const tools = makeFileSemanticTools(tracker, allowedStates, {
+      escalationFloor: config.agent.default_profile,
+    });
     return { sdkServers: () => buildTrackerSdkMcpServer({ ...tools, allowedStates }) };
   }
   const stdioPath = resolveStdioTrackerServerPath();

@@ -205,6 +205,33 @@ describe('Orchestrator plan mode', () => {
     expect((await orch.getPlan('i1'))?.status).toBe('approved');
   });
 
+  it('submit records the suggested complexity; approve applies it only when the issue is unrated', async () => {
+    const backend = new ScriptedPlanBackend();
+    const { orch, tracker } = makeOrch(backend);
+    backend.getDeps = (id) => orch.planRunDepsForTest(id);
+    backend.steps = [async (deps) => void (await deps.submitPlan('# Plan', undefined, 'complex'))];
+
+    await orch.startPlan('i1');
+    await until(async () => (await orch.getPlan('i1'))?.status === 'ready');
+    expect((await orch.getPlan('i1'))?.suggestedComplexity).toBe('complex');
+
+    await orch.approvePlan('i1');
+    expect(tracker.get('i1')?.complexity).toBe('complex'); // unrated → suggestion applied
+  });
+
+  it('an operator-set complexity is never overwritten by the plan suggestion', async () => {
+    const backend = new ScriptedPlanBackend();
+    const { orch, tracker } = makeOrch(backend);
+    backend.getDeps = (id) => orch.planRunDepsForTest(id);
+    backend.steps = [async (deps) => void (await deps.submitPlan('# Plan', undefined, 'complex'))];
+
+    await tracker.updateIssue('i1', { complexity: 'simple' }); // operator's explicit rating
+    await orch.startPlan('i1');
+    await until(async () => (await orch.getPlan('i1'))?.status === 'ready');
+    await orch.approvePlan('i1');
+    expect(tracker.get('i1')?.complexity).toBe('simple'); // untouched
+  });
+
   it('approve is blocked while a question is pending', async () => {
     const backend = new ScriptedPlanBackend();
     const { orch } = makeOrch(backend);

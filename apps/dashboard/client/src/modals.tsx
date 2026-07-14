@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import {
   api,
   type AgentEffort,
+  type IssueComplexity,
   type BoardIssueDTO,
   type BoardStateDTO,
   type IssueDetailDTO,
@@ -46,6 +47,13 @@ const EFFORTS: { value: string; label: string }[] = [
   { value: 'high', label: 'High' },
   { value: 'xhigh', label: 'X-High' },
   { value: 'max', label: 'Max' },
+];
+// Complexity rating → agent profile (effort + verification depth); '' = default profile.
+const COMPLEXITIES: { value: string; label: string }[] = [
+  { value: '', label: 'Default' },
+  { value: 'simple', label: 'Simple' },
+  { value: 'standard', label: 'Standard' },
+  { value: 'complex', label: 'Complex' },
 ];
 // Ticket type select options (derived from the shared ISSUE_TYPES so client/server stay in sync).
 const TYPE_OPTS: { value: string; label: string }[] = [
@@ -111,6 +119,7 @@ export function CreateTicketModal(props: {
   const [stateId, setStateId] = useState(props.preselectedStateId ?? props.states[0]?.id ?? '');
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState('');
+  const [complexity, setComplexity] = useState('');
   const [atts, setAtts] = useState<Attachment[]>([]);
   const [over, setOver] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -161,6 +170,7 @@ export function CreateTicketModal(props: {
       if (stateId) form.set('stateId', stateId);
       if (model) form.set('model', model);
       if (effort) form.set('effort', effort);
+      if (complexity) form.set('complexity', complexity);
       for (const a of atts) form.append('files', a.file, a.file.name);
       await api.createTicket(form);
       props.onCreated();
@@ -248,6 +258,20 @@ export function CreateTicketModal(props: {
                 onChange={(e) => setEffort((e.target as HTMLSelectElement).value)}
               >
                 {EFFORTS.map((x) => (
+                  <option key={x.value} value={x.value}>
+                    {x.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label class="field" style="margin-top:0">
+              <span>Complexity</span>
+              <select
+                data-test="ticket-complexity"
+                value={complexity}
+                onChange={(e) => setComplexity((e.target as HTMLSelectElement).value)}
+              >
+                {COMPLEXITIES.map((x) => (
                   <option key={x.value} value={x.value}>
                     {x.label}
                   </option>
@@ -349,6 +373,7 @@ export function TicketModal(props: {
   const [labels, setLabels] = useState<string[]>(i.labels);
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState<'' | AgentEffort>('');
+  const [complexity, setComplexity] = useState<'' | IssueComplexity>('');
   const [ticketType, setTicketType] = useState(i.type ?? '');
   const [labelInput, setLabelInput] = useState('');
   const [addingLabel, setAddingLabel] = useState(false);
@@ -392,6 +417,7 @@ export function TicketModal(props: {
         setLabels(d.labels);
         setModel(d.model ?? '');
         setEffort(d.effort ?? '');
+        setComplexity(d.complexity ?? '');
         setTicketType(d.type ?? '');
       }
     } catch (e) {
@@ -464,6 +490,7 @@ export function TicketModal(props: {
         labels,
         model: model || null,
         effort: effort || null,
+        complexity: complexity || null,
       });
       dirtyRef.current = false;
       setDirty(false);
@@ -1019,6 +1046,25 @@ export function TicketModal(props: {
                 }}
               >
                 {EFFORTS.map((x) => (
+                  <option key={x.value} value={x.value}>
+                    {x.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label class="field" style="margin:0">
+              <span>Complexity</span>
+              <select
+                data-test="edit-complexity"
+                disabled={busy}
+                value={complexity}
+                onChange={(e) => {
+                  setComplexity((e.target as HTMLSelectElement).value as '' | IssueComplexity);
+                  touch();
+                }}
+              >
+                {COMPLEXITIES.map((x) => (
                   <option key={x.value} value={x.value}>
                     {x.label}
                   </option>

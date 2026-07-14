@@ -6,3 +6,5 @@ coverage/
 # AI-tool config dirs (Codex/Claude Code) — not project source; don't gate on their formatting.
 .codex/
 .claude/
+# graphify artifact output — generated, not project source.
+graphify-out/

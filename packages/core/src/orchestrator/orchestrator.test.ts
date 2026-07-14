@@ -1253,3 +1253,49 @@ describe('Orchestrator', () => {
     expect(orchestrator.snapshot().merge_failures.map((m) => m.issue_id)).toContain('1');
   });
 });
+
+describe('Orchestrator — hot reload rebuilds the MCP config', () => {
+  it('re-invokes mcpConfigFactory with the reloaded config (escalation floor tracks default_profile)', async () => {
+    const backend = new MockBackend([{ status: 'success' }]);
+    const config = testConfig({ agent: { max_turns: 1, stall_timeout_ms: 0 } });
+    const tracker = new MemoryTracker({
+      issues: [],
+      activeStates: config.tracker.active_states,
+      terminalStates: config.tracker.terminal_states,
+    });
+    const reloaded = testConfig({
+      agent: { max_turns: 1, stall_timeout_ms: 0, default_profile: 'complex' },
+    });
+    const factoryCalls: string[] = [];
+    let nextReload: { config: typeof reloaded; promptBody: string } | null = null;
+    const orchestrator = new Orchestrator({
+      tracker,
+      backend,
+      workspaceManager: new FakeWorkspaceManager(),
+      config,
+      promptBuilder: new PromptBuilder('x'),
+      reload: () => {
+        const r = nextReload;
+        nextReload = null; // one-shot: subsequent ticks see "unchanged"
+        return r;
+      },
+      mcpConfigFactory: (c) => {
+        factoryCalls.push(c.agent.default_profile);
+        return undefined;
+      },
+    });
+
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(factoryCalls).toEqual([]); // no file change → no rebuild
+
+    nextReload = { config: reloaded, promptBody: 'y' };
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    // The rebuild ran exactly once, with the RELOADED config — the executors' captured
+    // escalation floor now matches what the worker resolves from the live config.
+    expect(factoryCalls).toEqual(['complex']);
+
+    await orchestrator.stop();
+  });
+});

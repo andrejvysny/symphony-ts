@@ -53,4 +53,22 @@ describe('config schema — agent/tracker prompt knobs', () => {
   it('rejects an invalid effort level', () => {
     expect(() => configSchema.parse({ agent: { effort: 'ultra' } })).toThrow();
   });
+
+  it('defaults complexity profiles: simple=medium/light, standard=inherit/full, complex=xhigh/full', () => {
+    const c = configSchema.parse({});
+    expect(c.agent.profiles.simple).toMatchObject({ effort: 'medium', verification: 'light' });
+    expect(c.agent.profiles.standard.effort).toBeUndefined();
+    expect(c.agent.profiles.standard.verification).toBe('full');
+    expect(c.agent.profiles.complex).toMatchObject({ effort: 'xhigh', verification: 'full' });
+    expect(c.agent.default_profile).toBe('standard');
+  });
+
+  it('a partial profile override keeps its sibling defaults; unknown keys are rejected', () => {
+    const c = configSchema.parse({ agent: { profiles: { simple: { effort: 'low' } } } });
+    expect(c.agent.profiles.simple.effort).toBe('low');
+    expect(c.agent.profiles.simple.verification).toBe('light'); // sibling default kept
+    expect(c.agent.profiles.complex.effort).toBe('xhigh'); // other profiles keep defaults
+    expect(() => configSchema.parse({ agent: { profiles: { simple: { nope: true } } } })).toThrow();
+    expect(() => configSchema.parse({ agent: { default_profile: 'huge' } })).toThrow();
+  });
 });

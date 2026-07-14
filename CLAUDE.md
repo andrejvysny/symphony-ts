@@ -103,12 +103,36 @@ behind one `CodingAgentBackend` interface — Claude Agent SDK and a CLI stream-
   is not applied there).
 - The orchestrator is **mostly** read-only on the tracker — the agent moves tickets via the semantic
   tracker tools and may only set active + `review_state`, never a terminal state. The orchestrator
-  itself writes the tracker in five narrow spots: `markInProgressOnPickup` (entry-lane → In Progress on
+  itself writes the tracker in six narrow spots: `markInProgressOnPickup` (entry-lane → In Progress on
   dispatch, awaited), `finalizeTerminal` (worktree-mode merge-on-accept comment),
   `migrateDroppedStates` (one-time Rework/Merging → In Progress), `persistUsage` (cumulative
-  per-task token/cost usage written onto the issue's `usage` field on every worker exit — best-effort,
-  the only metadata write), and `commitOrder` (the Sequence-approve path: writes `rank` + `blockedBy`
-  then moves the batch Backlog → entry lane). CLI-backend writes funnel through the orchestrator's bridge.
+  per-task token/cost usage written onto the issue's `usage` field on every worker exit — best-effort),
+  `commitOrder` (the Sequence-approve path: writes `rank` + `blockedBy` then moves the batch Backlog →
+  entry lane), and `approvePlan`'s `setComplexityIfUnset` (applies the planning agent's suggested
+  complexity only when the operator set none). CLI-backend writes funnel through the orchestrator's bridge.
+- **Complexity profiles** (claude-sdk only): a ticket's optional `complexity`
+  (`simple|standard|complex`) selects `agent.profiles.<rating>` (effort/model/verification/
+  max_agent_steps), resolved per turn in `worker.ts`. Precedence per knob: `issue.effort|model` >
+  profile > global `agent.*` > model default; profile selection `issue.complexity >
+agent.default_profile`. The system prompt has exactly TWO variant texts — `light` (simple; narrow
+  targeted verification + a `tracker_escalate` clause) and `full` (standard/complex; build+tests+lint
+  - coverage-first diff self-review + claims-vs-tool-results audit); complex differs from standard by
+    effort only. `tracker_escalate` is upward-only against the EFFECTIVE rating (`complexity ??
+default_profile` — the floor, threaded into the executor) via the atomic
+    `escalateComplexity`/`setComplexityIfUnset` tracker ops (one locked mutateIssue each); its tool
+    RESULT carries the full protocol text because the system prompt is fixed for the current query —
+    the worker re-reads the issue (`fetchIssueById`) at each turn ≥2 so the next query runs at the
+    raised profile. The protocol text lives ONLY in the system prompt; the WORKFLOW body is task data.
+    `agent.system_prompt` override disables the profile-scaled text (effort/model routing still
+    applies). Routing is gated to `backend === 'claude-sdk'`: claude-cli consumes systemPrompt/maxTurns
+    and codex/opencode consume model from RunOptions (codex/opencode silently drop systemPrompt+effort,
+    claude-cli drops effort), and the CLI stdio bridge exposes exactly the three base tracker tools —
+    no escalation wording may reach a backend without the tool. Tracker tool descriptions are
+    single-sourced in `@symphony/shared` (`tracker-tool-descriptions.ts`); tracker re-exports them.
+    Plan mode suggests a rating via `symphony_submit_plan`'s optional `complexity` field
+    (`plan.suggestedComplexity`, replaced per agent submission), applied on approval only when unset.
+    Each worker turn appends a structured `dispatch` record (profile/effort/prompt variant) to the
+    per-turn audit log.
 - The file store keeps state id === state name. `blockedBy` is `[]` for every non-sequenced ticket; the
   **Sequence** feature (`approveOrder` → `commitOrder`) is the only thing that populates it, which
   activates the `blockedByNonTerminal` dispatch gate (`dispatch.ts`). `fetchCandidateIssues` refreshes

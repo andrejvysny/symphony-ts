@@ -50,6 +50,8 @@ export interface PlanDTO {
   qa: PlanAsk[];
   comments: PlanComment[];
   revision: number;
+  /** The planning agent's complexity rating (applied to the issue on approval when unset there). */
+  suggestedComplexity?: IssueComplexity;
   /** Why the last plan run failed (set when status is 'failed'); shown in the UI. */
   error?: string;
   /** Classified failure category (e.g. 'auth_required') for a tailored hint. */
@@ -164,6 +166,7 @@ export interface IssueDetailDTO {
   /** Per-task agent overrides (null = inherit the global agent config). */
   model: string | null;
   effort: AgentEffort | null;
+  complexity: IssueComplexity | null;
   /** Token/cost usage for the task: live while running, else persisted; null when none. */
   usage: {
     input_tokens: number;
@@ -237,6 +240,8 @@ export interface LabelInfo {
 }
 /** Reasoning-effort level for the coding agent (maps to the SDK `effort` option). */
 export type AgentEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+/** Per-task complexity rating selecting the agent profile (effort + verification depth). */
+export type IssueComplexity = 'simple' | 'standard' | 'complex';
 
 export interface IssueEdit {
   title?: string;
@@ -248,6 +253,7 @@ export interface IssueEdit {
   /** Per-task agent overrides; null clears back to the global agent config. */
   model?: string | null;
   effort?: AgentEffort | null;
+  complexity?: IssueComplexity | null;
 }
 
 export interface SnapshotBlocked {

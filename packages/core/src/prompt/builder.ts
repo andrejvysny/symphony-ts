@@ -3,12 +3,22 @@ import type { NormalizedIssue } from '@symphony/shared';
 import { ConfigError } from '@symphony/shared';
 import { DEFAULT_PROMPT_STATE_NAMES, type PromptStateNames } from './system-prompt.js';
 
-const DEFAULT_PROMPT = `You are working on an issue from the tracker.
+// Pure task data + one protocol pointer — the operating contract itself lives in the system
+// prompt (see system-prompt.ts), so the body never restates it (it would be paid twice per run).
+const DEFAULT_PROMPT = `You have been assigned issue {{ issue.identifier }}.
 
+<issue>
 Identifier: {{ issue.identifier }}
+Issue id (pass as task_id to the tracker tools): {{ issue.id }}
 Title: {{ issue.title }}
+{% if issue.priority %}Priority: {{ issue.priority }}
+{% endif %}{% if issue.labels.size > 0 %}Labels: {{ issue.labels | join: ", " }}
+{% endif %}Complexity: {{ issue.complexity }}
+Description:
+{% if issue.description %}{{ issue.description }}{% else %}(No description was provided. Treat the title as the specification; if it is too vague to implement safely, follow the blocked protocol.){% endif %}
+</issue>
 
-{% if issue.description %}{{ issue.description }}{% else %}No description provided.{% endif %}`;
+Implement this issue end to end, following your operating protocol.`;
 
 /** Liquid template input (SPEC §5.4): issue fields + attempt (null on first try). */
 export interface PromptContext {
@@ -47,7 +57,10 @@ export class PromptBuilder {
   build(issue: NormalizedIssue, attempt: number | null): string {
     let body: string;
     try {
-      body = this.engine.parseAndRenderSync(this.template, { issue, attempt });
+      // Default `complexity` in the render context: templates may reference {{ issue.complexity }}
+      // unguarded, and strictVariables MUST NOT throw on issues stored before the field existed.
+      const ctx = { issue: { ...issue, complexity: issue.complexity ?? 'standard' }, attempt };
+      body = this.engine.parseAndRenderSync(this.template, ctx);
     } catch (e) {
       throw new ConfigError(`prompt render failed: ${(e as Error).message}`);
     }
@@ -105,6 +118,8 @@ export class PromptBuilder {
         `commit SHA and move the issue to "${this.states.review}". If you are genuinely blocked, post a ` +
         'comment describing the specific blocker, then call AskUserQuestion with that question to ' +
         `park this run for an operator, leaving the issue in "${this.states.inProgress}".`,
+      'Before posting your summary, audit each claim in it against a tool result you actually ' +
+        'received this session.',
     );
     return lines.join('\n');
   }

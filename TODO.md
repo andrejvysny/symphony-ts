@@ -1,3 +1,23 @@
+# TODO — Complexity profiles + prompt rewrite (token-efficiency routing)
+
+Plan: `~/.claude/plans/act-as-expert-on-sequential-lantern.md`
+Locked: hybrid escalation (tool + prompt) · claude-sdk-gated routing · 2 prompt variants (light/full) · plan-mode suggests complexity.
+
+- [x] P1 shared — `IssueComplexity`, `NormalizedIssue.complexity`, `COMPLEXITY_ORDER`, `tracker-tool-descriptions.ts` (4 tools + escalate protocol text)
+- [x] P2 tracker — input/patch/store/adapter/memory/null + cache-field fix + `fetchIssueById` (on Tracker) + `ComplexityWriter` (`escalateComplexity`/`setComplexityIfUnset`, atomic via mutateIssue) + `tracker_escalate` executor (floor in opts) + description re-exports
+- [x] P3 agent-backends — sdk-tracker-tool.ts shared descriptions + `tracker_escalate` registered only when deps carry the executor (SDK impl runs)
+- [x] P4 core config — `agent.profiles` (simple=medium/light, standard=inherit/full, complex=xhigh/full) + `default_profile` (prefault)
+- [x] P5 core prompt — rewrite: 2 variants (full 3,998 chars / light 4,107 vs old ~4,300), new `<narration>`, act-don't-overplan, autonomy clause, coverage-first review, claims audit; builder render-default + slim DEFAULT_PROMPT (id fix) + continuation audit line; system-prompt.test.ts (6) + builder tests
+- [x] P6 core worker — claude-sdk-gated resolution block + per-turn `fetchIssueById` re-read + dispatch record line in audit log; runtime.ts threads escalation floor; 8 new worker tests incl. mid-run escalation
+- [x] P7 plan-mode — `suggestedComplexity`: submit schema field, plan-prompt clause, onPlanSubmit persist (replaced per submission), approvePlan `setComplexityIfUnset`; 2 plan tests
+- [x] P8 dashboard — complexity on create/PATCH routes (isComplexity, invalid_complexity 400), source DTO/passthrough, client pickers (create+edit modals), `PlanDTO.suggestedComplexity` + plan.tsx "rates it X"; server tests
+- [x] P9 docs — WORKFLOW.md.example (profiles frontmatter + slim body), root WORKFLOW.md slim body, CLAUDE.md invariants (6 write spots + complexity-profiles invariant)
+- [x] P10 gates — build ✓ · 391 tests ✓ · typecheck ✓ · lint ✓ · format:check ✓ (added graphify-out/ to .prettierignore)
+
+Follow-ups (manual): live e2e — create a `simple` ticket, confirm `dispatch` record (profile/effort/variant) in `logs_root/<id>/1/events.jsonl`; compare `IssueUsage` vs a standard ticket.
+
+---
+
 # TODO — LLM-assisted ticket Sequencing ("Sequence" tab)
 
 Plan: `~/.claude/plans/act-as-senior-software-expressive-frog.md`

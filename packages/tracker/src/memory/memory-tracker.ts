@@ -1,7 +1,16 @@
-import type { IssuePlan, IssueStateRef, NormalizedIssue, OrderRun } from '@symphony/shared';
+import type {
+  IssueComplexity,
+  IssuePlan,
+  IssueStateRef,
+  NormalizedIssue,
+  OrderRun,
+} from '@symphony/shared';
+import { COMPLEXITY_ORDER } from '@symphony/shared';
 import type {
   BoardReader,
+  ComplexityWriter,
   CreateIssueInput,
+  EscalateResult,
   IssueCreator,
   IssuePatch,
   IssueRemover,
@@ -49,7 +58,15 @@ function synthStates(active: string[], terminal: string[]): WorkflowStateInfo[] 
  * state transitions so a test can move an issue Todo → In Progress → Done.
  */
 export class MemoryTracker
-  implements Tracker, IssueCreator, BoardReader, IssueWriter, IssueRemover, PlanStore, OrderStore
+  implements
+    Tracker,
+    IssueCreator,
+    BoardReader,
+    IssueWriter,
+    IssueRemover,
+    PlanStore,
+    OrderStore,
+    ComplexityWriter
 {
   readonly kind = 'memory';
   private readonly issues = new Map<string, NormalizedIssue>();
@@ -88,6 +105,11 @@ export class MemoryTracker
     return out;
   }
 
+  async fetchIssueById(id: string): Promise<NormalizedIssue | null> {
+    const issue = this.issues.get(id);
+    return issue ? { ...issue } : null;
+  }
+
   // ---- BoardReader ----
   async fetchAllIssues(): Promise<NormalizedIssue[]> {
     return [...this.issues.values()].map((i) => ({ ...i }));
@@ -124,6 +146,10 @@ export class MemoryTracker
     if (patch.effort !== undefined) {
       if (patch.effort === null) delete issue.effort;
       else issue.effort = patch.effort;
+    }
+    if (patch.complexity !== undefined) {
+      if (patch.complexity === null) delete issue.complexity;
+      else issue.complexity = patch.complexity;
     }
     if (patch.usage !== undefined) issue.usage = patch.usage;
     if (patch.held !== undefined) {
@@ -225,9 +251,35 @@ export class MemoryTracker
       blockedBy: [],
       createdAt: new Date(0).toISOString(),
       updatedAt: new Date(0).toISOString(),
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.effort !== undefined ? { effort: input.effort } : {}),
+      ...(input.complexity !== undefined ? { complexity: input.complexity } : {}),
     };
     this.issues.set(issue.id, issue);
     return { ...issue };
+  }
+
+  // ---- ComplexityWriter ----
+  async escalateComplexity(
+    issueId: string,
+    to: IssueComplexity,
+    floor: IssueComplexity,
+  ): Promise<EscalateResult> {
+    const issue = this.issues.get(issueId);
+    if (!issue) throw new Error(`issue ${issueId} not found`);
+    const effective = issue.complexity ?? floor;
+    if (COMPLEXITY_ORDER.indexOf(to) <= COMPLEXITY_ORDER.indexOf(effective))
+      return { escalated: false, effective };
+    issue.complexity = to;
+    return { escalated: true, effective: to };
+  }
+
+  async setComplexityIfUnset(issueId: string, complexity: IssueComplexity): Promise<boolean> {
+    const issue = this.issues.get(issueId);
+    if (!issue) throw new Error(`issue ${issueId} not found`);
+    if (issue.complexity !== undefined) return false;
+    issue.complexity = complexity;
+    return true;
   }
 
   // ---- test helpers ----

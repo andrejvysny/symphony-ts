@@ -11,6 +11,16 @@ export interface Blocker {
 export type AgentEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 /**
+ * Per-task complexity rating selecting the agent profile (`agent.profiles.*` in config): effort,
+ * verification depth, and step budget. Unset falls back to `agent.default_profile`. Escalation
+ * (agent-raised via `tracker_escalate`) is upward-only: simple < standard < complex.
+ */
+export type IssueComplexity = 'simple' | 'standard' | 'complex';
+
+/** Escalation order for {@link IssueComplexity} comparisons (index = rank; lower = simpler). */
+export const COMPLEXITY_ORDER: readonly IssueComplexity[] = ['simple', 'standard', 'complex'];
+
+/**
  * Cumulative agent token/cost usage for one task, persisted across worker exits
  * (and process restarts) so completed tickets retain their counts. Accumulated by
  * the orchestrator from absolute `usage` events (SPEC §13.5 delta logic).
@@ -131,6 +141,12 @@ export interface IssuePlan {
   comments: PlanComment[];
   /** Bumped on each agent (re)generation of the plan. */
   revision: number;
+  /**
+   * The planning agent's complexity rating for the ticket (from `symphony_submit_plan`); replaced
+   * on each agent submission, untouched by operator markdown edits. Applied to the issue on plan
+   * approval only when the operator has not set an explicit `complexity`.
+   */
+  suggestedComplexity?: IssueComplexity;
   /** Why the last plan run failed (operator-facing); set on `status:'failed'`, cleared on (re)start. */
   error?: string;
   /** Classified category of {@link error} (e.g. `auth_required`) for a tailored UI hint. */
@@ -243,6 +259,8 @@ export interface NormalizedIssue {
   model?: string;
   /** Per-task reasoning-effort override; falls back to `agent.effort`. */
   effort?: AgentEffort;
+  /** Per-task complexity rating selecting the agent profile; falls back to `agent.default_profile`. */
+  complexity?: IssueComplexity;
   /** Cumulative token/cost usage accrued by the agent on this task; omitted when none. */
   usage?: IssueUsage;
   /** Plan-mode artifact (generated plan + Q&A + comments); omitted until a plan run starts. */

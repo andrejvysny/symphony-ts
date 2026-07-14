@@ -14,6 +14,8 @@ export type {
   IssueComment,
   PlanStore,
   OrderStore,
+  ComplexityWriter,
+  EscalateResult,
 } from './tracker.js';
 export {
   supportsIssueCreation,
@@ -23,6 +25,7 @@ export {
   supportsActivity,
   supportsPlanStore,
   supportsOrderStore,
+  supportsComplexityWriter,
   refreshBlockerStates,
 } from './tracker.js';
 export { MemoryTracker, type MemoryTrackerOptions } from './memory/memory-tracker.js';
@@ -43,7 +46,9 @@ export {
   TRACKER_GET_TASK_DESCRIPTION,
   TRACKER_UPDATE_STATUS_DESCRIPTION,
   TRACKER_ADD_COMMENT_DESCRIPTION,
+  TRACKER_ESCALATE_DESCRIPTION,
   type FileSemanticTarget,
+  type FileSemanticToolsOptions,
   type SemanticTools,
   type ToolResult,
   type TrackerExecutor,
