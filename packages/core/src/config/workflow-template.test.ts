@@ -7,14 +7,19 @@ import { WORKFLOW_TEMPLATE } from './workflow-template.js';
 
 // The starter `symphony init` writes must always parse + render — it's a user's first contact.
 describe('WORKFLOW_TEMPLATE', () => {
-  it('parses into a valid config (single_dir + claude-sdk, dashboard on)', () => {
+  it('parses into a valid config (single_dir + claude-sdk, no host-owned keys)', () => {
     const { frontMatter, promptBody } = parseWorkflowFile(WORKFLOW_TEMPLATE);
     const config = resolveConfig(parseConfig(frontMatter), '/tmp');
     expect(config.tracker.kind).toBe('file');
     expect(config.workspace.mode).toBe('single_dir');
     expect(config.agent.backend).toBe('claude-sdk');
-    expect(config.server?.port).toBe(4500);
-    expect(config.tracker.project_id).toBeUndefined(); // no active project by default
+    // A per-project layer must not carry host-owned keys (they'd be denylisted + warn at boot).
+    const raw = frontMatter as Record<string, unknown>;
+    expect(raw['projects']).toBeUndefined();
+    expect(raw['polling']).toBeUndefined();
+    expect(raw['tracker']).toBeUndefined();
+    expect(raw['server']).toBeUndefined();
+    expect(config.tracker.project_id).toBeUndefined();
     expect(promptBody.length).toBeGreaterThan(0);
   });
 

@@ -73,16 +73,22 @@ dashboard prompts you to create a project (it writes the file back). Editing key
 
 - `tracker.kind` → `file` (the only supported tracker).
 - `tracker.data_root` → leave as `~/.symphony` (or point elsewhere; the store is created on demand).
-- `tracker.project_id` → the active project key, a slug naming its directory under
-  `<data_root>/projects/`. **Unset = no active project** (there is no implicit `default`); the
-  dashboard's project switcher creates/opens one and writes it back here. Activating a project by
-  hand-editing this while the orchestrator is running needs a restart — use the switcher for live
-  re-pointing.
 - `tracker.active_states` / `review_state` / `terminal_states` → state **names** (case-sensitive). The
   agent may set `active_states` + `review_state`, never a terminal state. These names are seeded into
   the project's `states.json`, so a typo just creates a state nothing dispatches into. Defaults:
   active `[Todo, In Progress, Rework, Merging]`, review `Human Review`, terminal `[Done, Cancelled]`.
-- `workspace.repo` → absolute path to your disposable local repo (a real git repo with ≥1 commit).
+- `projects:` → the registry the multi-project host reads at startup. Add ONE entry for your
+  playground repo (or skip this and use the dashboard's **+ New project** once running, step 4):
+  ```yaml
+  projects:
+    - name: Playground
+      project_id: playground
+      repo: ~/tmp/symphony-playground # absolute path to your disposable local repo, ≥1 commit
+      identifier: PG # issue id prefix → PG-1, PG-2, …
+      open: true # host opens (and keeps running) this project at startup
+  ```
+  (`tracker.project_id` still exists but is legacy — read only by the one-time migration from an older
+  single-project WORKFLOW.md; new configs use `projects[].open` instead.)
 
 First-run-safe agent knobs are already set in the example: `backend: claude-sdk`,
 `permission_mode: bypassPermissions`, `max_concurrent_agents` low, `max_turns` low,
@@ -128,23 +134,28 @@ node apps/cli/dist/main.js ./WORKFLOW.md --port 4500
   per-agent detail drawer with live agent-event log via SSE, header **project switcher**, and a
   **Settings** panel).
 - Logs stream to the terminal (pretty by default; `--json-logs` for structured).
-- JSON API (read): `GET /api/v1/state`, `GET /api/v1/meta` (run constants: capacity, caps, backend),
-  `GET /api/v1/capabilities`, `GET /api/v1/board`, `GET /api/v1/states`, `GET /api/v1/labels`,
-  `GET /api/v1/sessions` (enriched: backend, last_action, continuation_count),
-  `GET /api/v1/:issueIdentifier`, plus `GET /api/v1/issues/:id/detail` and
-  `GET /api/v1/sessions/:issueId/logs` (SSE).
-- Issue edits (ticket modal): `PATCH /api/v1/issues/:id/state` (move) and
-  `PATCH /api/v1/issues/:id` (title/description/priority/labels), `POST /api/v1/tickets` (create),
-  `POST /api/v1/issues/:id/comments`.
-- Projects (switcher): `GET /api/v1/projects`, `POST /api/v1/projects` (create a new file-store
-  project dir + register it), `POST /api/v1/projects/switch` (live re-point — terminates running
-  agents, swaps tracker+repo, resets, resumes; no restart). Registry lives in `WORKFLOW.md`
-  `projects:` (each entry `{name, project_id, repo, identifier}`).
-- Settings (panel): `GET /api/v1/settings`, `PATCH /api/v1/settings` (agent/polling/branch_prefix;
-  persisted to `WORKFLOW.md` front matter and applied live).
-- Sessions control: `POST /api/v1/sessions/terminate-all`, `POST /api/v1/sessions/:issueId/terminate`,
-  `POST /api/v1/sessions/:issueId/unblock`, `POST /api/v1/refresh`.
-- Stop with Ctrl-C (graceful shutdown).
+- JSON API (read, project-scoped under `/api/v1/projects/<projectId>/…`): `.../state`, `.../meta` (run
+  constants: capacity, caps, backend), `.../capabilities`, `.../board`, `.../states`, `.../labels`,
+  `.../sessions` (enriched: backend, last_action, continuation_count),
+  `.../issues/by-identifier/:identifier`, plus `.../issues/:id/detail` and
+  `.../sessions/:issueId/logs` (SSE).
+- Issue edits (ticket modal, same project scope): `PATCH .../issues/:id/state` (move) and
+  `PATCH .../issues/:id` (title/description/priority/labels), `POST .../tickets` (create),
+  `POST .../issues/:id/comments`.
+- Projects (registry, unscoped): `GET /api/v1/projects`, `POST /api/v1/projects` (register + scaffold
+  a new project dir), `PATCH /api/v1/projects/:id`, `DELETE /api/v1/projects/:id` (refuses while open),
+  `POST /api/v1/projects/:id/open`, `POST /api/v1/projects/:id/close`. There is no "switch" any more —
+  see **Multi-project operations** below. Registry lives in the global `WORKFLOW.md` `projects:` (each
+  entry `{name, project_id, repo, identifier, open, …}`).
+- Settings (panel, global defaults): `GET /api/v1/settings`, `PATCH /api/v1/settings`
+  (agent/polling/branch_prefix; persisted to the global `WORKFLOW.md` front matter and applied live to
+  every open project).
+- Host status: `GET /api/v1/system`, `GET /api/v1/activity` (per-project status + the shared slot
+  budget usage).
+- Sessions control: project-scoped `POST .../sessions/:issueId/terminate`,
+  `POST .../sessions/:issueId/unblock`, `POST .../sessions/terminate-all`, `POST .../refresh`; the
+  unscoped `POST /api/v1/sessions/terminate-all` kills every session in every open project.
+- Stop with Ctrl-C (graceful shutdown — every open project drains).
 
 ## 5. Expected behavior
 
@@ -256,15 +267,39 @@ tmux attach -t symphony-<IDENTIFIER>
 ```
 
 Raw stdout is `tee`'d to `logs_root` (`run.jsonl` / `err.log` per turn; default `<tmpdir>/symphony_logs`,
-override with `--logs-root`). This has **no effect** on the in-process `claude-sdk` backend.
+namespaced per project as `<logs_root>/<project_id>`). No CLI flag — set `logs_root:` in WORKFLOW.md
+(globally, or per project) to relocate it. This has **no effect** on the in-process `claude-sdk` backend.
 
-## Multi-project
+## Multi-project operations
 
-Each project is a repo plus its own store directory under `~/.symphony/projects/`. Registered projects
-live in `WORKFLOW.md` `projects:` (each `{name, project_id, repo, identifier}`). Use the dashboard's
-header **project switcher** to switch live (`POST /api/v1/projects/switch`): it terminates running
-agents, atomically swaps the tracker + repo scope, and resumes — no restart. Sessions do not carry
-across projects.
+Every registered project can run CONCURRENTLY — there is no single "active" project any more. The
+registry lives in the global `~/.symphony/WORKFLOW.md` `projects:` (each entry `{name, project_id,
+repo, identifier, open, …}`); a `<repo>/WORKFLOW.md` is that project's OPTIONAL overrides+prompt layer,
+merged over the global one.
+
+- **Open / close** — dashboard: the project switcher's Open/Close control. API:
+  `POST /api/v1/projects/:id/open`, `POST /api/v1/projects/:id/close` with an optional body
+  `{ "mode": "graceful" | "abort" }`. `graceful` (the default) drains and waits ≤30s for in-flight
+  runs before releasing resources; `abort` stops immediately and writes a warm-resume checkpoint for
+  each running task instead. The dashboard itself only ever **selects a view** between already-open
+  projects — it never calls the server to do that. `open: true` in the registry makes a project
+  auto-open (and stay open) on every `symphony` startup; sessions never carry across projects.
+- **Activity** — `GET /api/v1/activity` reports every open project's status plus running/blocked
+  counts and the shared `SlotPool` usage (one concurrency budget across ALL open projects);
+  `GET /api/v1/system` is the lighter host-identity probe.
+- **Per-project resources** — namespaced under `<root>/<sanitized-project-key>`: worktrees
+  (`<workspace.root>/<key>/…`), raw tmux logs (`<logs_root>/<key>/…`), and the tracker bridge socket
+  (`<data_root>/sockets/<key>.sock`). A registry entry's `workspace_root`/`logs_root` pin a project to
+  a path from BEFORE multi-project instead (set automatically by the hoist migration below) — leave
+  them unset for a fresh project.
+- **Legacy WORKFLOW.md hoist** — the first time `symphony` runs against a directory that still holds an
+  old single-project `./WORKFLOW.md` (`workspace.repo` set directly, no `projects:`), that project is
+  hoisted into the global registry once; the cwd file is never modified and becomes that project's
+  overrides layer from then on. Expect a recurring boot-time log line —
+  `per-project WORKFLOW.md set host-owned keys; they were ignored` — whenever that now-overrides layer
+  still has denylisted keys (`projects`, `tracker.data_root`, `tracker.project_id`, `polling`,
+  `agent.max_concurrent_agents`/`max_concurrent_plans`, `project_workflow_filename`) left over from
+  before the hoist. This is expected; prune those keys from the file to silence it.
 
 ## Reset between runs
 

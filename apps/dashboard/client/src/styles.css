@@ -233,15 +233,20 @@ body {
   border-radius: 8px;
   background: var(--surface);
 }
+.gauge {
+  flex: none;
+}
 .gauge .val {
   font-family: var(--mono);
   font-size: 12.5px;
   color: var(--fg);
+  white-space: nowrap;
 }
 .gauge .val span {
   color: var(--faint);
 }
 .gauge .cap {
+  white-space: nowrap;
   font-size: 10px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -290,6 +295,16 @@ body {
 }
 .usage-sep {
   color: var(--muted-2);
+}
+/* Only rendered when open projects span >1 CLAUDE_CONFIG_DIR — disambiguates which account the
+   gauge's numbers belong to. */
+.acct {
+  margin-left: 4px;
+  color: var(--fg);
+  opacity: 0.75;
+}
+.acct::before {
+  content: '· ';
 }
 
 /* live dot (ping + core) */
@@ -2063,7 +2078,8 @@ body.resizing-x {
 
 /* ---- manage projects modal ---- */
 .pm-modal {
-  width: 620px;
+  width: 680px;
+  max-width: 94vw;
 }
 .pm-list {
   display: flex;
@@ -2073,11 +2089,13 @@ body.resizing-x {
   overflow-y: auto;
   margin-bottom: 14px;
 }
+/* Rows stack: identity on top, the (now longer) Select/Open/Close/… action strip below, wrapping —
+   a single flex line overflowed the modal once open/close joined the per-row controls. */
 .pm-row {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 9px;
   padding: 11px 12px;
   background: var(--surface);
   border: 1px solid var(--hairline);
@@ -2134,8 +2152,9 @@ body.resizing-x {
 .pm-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 6px;
-  flex: none;
 }
 .pm-edit {
   display: flex;
@@ -3554,4 +3573,199 @@ body.resizing-x {
   gap: 5px;
   font-size: 12px;
   color: var(--muted);
+}
+
+/* ===================== multi-project: activity badge · switcher rows · picker ===================== */
+
+/* host-wide activity pill (▶running ▲blocked) + its per-project popover */
+.actbadge {
+  position: relative;
+}
+.actbadge-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  color: var(--fg-1);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+}
+.actbadge-pill:hover {
+  filter: brightness(1.12);
+}
+.actbadge-pill.hot {
+  border-color: var(--green-border);
+}
+.ab-idle {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--faint);
+  flex: none;
+}
+.ab-n {
+  font-variant-numeric: tabular-nums;
+}
+.ab-n.warn {
+  color: var(--amber);
+}
+.ab-n.dim {
+  color: var(--faint);
+}
+.actbadge-menu {
+  left: auto;
+  right: 0;
+  width: 320px;
+}
+.ab-row {
+  align-items: flex-start;
+}
+.ab-counts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.ab-c {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-2);
+}
+.ab-c.run {
+  color: var(--green);
+}
+.ab-c.warn {
+  color: var(--amber);
+}
+.ab-c.dim {
+  color: var(--faint);
+}
+.ab-c.dev {
+  color: var(--blue);
+}
+.ab-issues {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+}
+.ab-foot {
+  padding: 7px 8px 3px;
+  font-size: 10.5px;
+  color: var(--muted-2);
+  border-top: 1px solid var(--hairline);
+  margin-top: 4px;
+}
+
+/* switcher rows carry live dots + per-row Open/Stop controls */
+.proj-menu {
+  width: 380px;
+}
+.mi-dots {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  margin-top: 2px;
+}
+.mi-ctl {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 2px;
+}
+.mi-warn {
+  font-size: 10.5px;
+  color: var(--amber);
+  max-width: 150px;
+  line-height: 1.35;
+}
+
+/* "pick a project" grid — shown when projects exist but none is selected */
+.picker-wrap {
+  align-items: flex-start;
+  padding: 40px 16px;
+  overflow-y: auto;
+}
+.picker {
+  width: 100%;
+  max-width: 760px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.picker-head {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.picker-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.picker-sub {
+  font-size: 12.5px;
+  color: var(--muted-2);
+}
+.picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+}
+.picker-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  cursor: pointer;
+}
+.picker-card:hover {
+  border-color: var(--border-strong);
+}
+.picker-card.open {
+  border-color: var(--green-border);
+}
+.pc-top {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+.pc-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.pc-sub {
+  font-size: 11px;
+  color: var(--muted-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pc-counts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  min-height: 16px;
+}
+.pc-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+.picker-foot {
+  display: flex;
+  justify-content: flex-start;
 }

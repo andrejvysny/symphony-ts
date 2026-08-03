@@ -88,6 +88,24 @@ describe('runtime file tracker wiring', () => {
     expect(server?.env?.['SYMPHONY_TRACKER_SOCK']).toBe(path.join(root, 'tracker.sock'));
     expect(JSON.parse(server?.env?.['SYMPHONY_AGENT_STATES'] ?? '[]')).toContain('Human Review');
   });
+
+  it('buildMcpConfig (file + claude-cli) threads opts.trackerSocketPath into the stdio env', () => {
+    const config = cfg({
+      tracker: { kind: 'file', data_root: root, project_id: 'demo' },
+      agent: { backend: 'claude-cli' },
+    });
+
+    const withOverride = buildMcpConfig(config, { trackerSocketPath: '/custom/sock' });
+    expect(withOverride?.stdioServers?.['symphony']?.env?.['SYMPHONY_TRACKER_SOCK']).toBe(
+      '/custom/sock',
+    );
+
+    // Omitting opts falls back to the legacy per-data_root trackerSocketPath(config).
+    const withoutOverride = buildMcpConfig(config);
+    expect(withoutOverride?.stdioServers?.['symphony']?.env?.['SYMPHONY_TRACKER_SOCK']).toBe(
+      trackerSocketPath(config),
+    );
+  });
 });
 
 describe.skipIf(process.platform === 'win32')('trackerSocketPath length fallback', () => {

@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { renderMarkdown, type RenderAnchor } from './markdown.js';
 import { relTime } from './util.js';
-import {
-  api,
-  type BoardIssueDTO,
-  type PlanComment,
-  type PlanDTO,
-  type PlanQuestion,
-  type PlanStatus,
-  type PlanTextAnchor,
-  type RuntimeInfo,
+import { useProjectApi } from './api-context.js';
+import type {
+  BoardIssueDTO,
+  PlanComment,
+  PlanDTO,
+  PlanQuestion,
+  PlanQuestionOption,
+  PlanStatus,
+  PlanTextAnchor,
+  RuntimeInfo,
 } from './api.js';
 
 // markdown rendering lives in ./markdown.tsx (renderMarkdown / renderMd)
@@ -44,6 +45,7 @@ function quoteFromSelection(container: HTMLElement): PlanTextAnchor | null {
 // ---- live agent log (the plan agent thinking) ----
 
 function useLiveLog(issueId: string, active: boolean): string[] {
+  const api = useProjectApi();
   const [lines, setLines] = useState<string[]>([]);
   useEffect(() => {
     if (!active) return;
@@ -62,7 +64,7 @@ function useLiveLog(issueId: string, active: boolean): string[] {
       }
     };
     return () => es.close();
-  }, [issueId, active]);
+  }, [issueId, active, api, api.projectId]);
   return lines;
 }
 
@@ -103,6 +105,7 @@ export function PlanModal(props: {
   onClose: () => void;
   onChanged: () => void;
 }) {
+  const api = useProjectApi();
   const { issue } = props;
   const [plan, setPlan] = useState<PlanDTO | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -124,7 +127,7 @@ export function PlanModal(props: {
     } catch (e) {
       setErr((e as Error).message);
     }
-  }, [issue.id]);
+  }, [issue.id, api, api.projectId]);
 
   // Poll the plan while open (status transitions during a run); the live log carries the agent stream.
   useEffect(() => {

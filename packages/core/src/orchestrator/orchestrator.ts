@@ -41,6 +41,12 @@ import {
 } from '@symphony/tracker';
 import type { SymphonyConfig } from '../config/resolve.js';
 import { dispatchPreflight } from '../config/validate.js';
+import {
+  createSlotBudget,
+  type SlotBudget,
+  type SlotLease,
+  type SlotMember,
+} from '../host/slot-pool.js';
 import { type Logger, noopLogger } from '../observability/logger.js';
 import { PromptBuilder } from '../prompt/builder.js';
 import {
@@ -82,10 +88,25 @@ export interface OrchestratorDeps {
   mcpConfig?: McpConfig;
   /** Hot-reload hook: returns the latest config + prompt body, or null to keep current. */
   reload?: () => { config: SymphonyConfig; promptBody: string } | null;
-  /** Rebuild deps for a new project on {@link Orchestrator.switchProject} (live re-point). */
-  trackerFactory?: (config: SymphonyConfig) => Tracker;
+  /** Rebuild the MCP tool executors when {@link reload} produced a new config (their captured
+   *  settable states / escalation floor must track it). */
   mcpConfigFactory?: (config: SymphonyConfig) => McpConfig | undefined;
-  workspaceManagerFactory?: (config: SymphonyConfig) => IWorkspaceManager;
+  /**
+   * Shared process-global concurrency budget, when several orchestrators (one per open project) run
+   * in one host process. Omitted ⇒ this instance builds and owns a PRIVATE budget sized from
+   * `agent.max_concurrent_agents`/`max_concurrent_plans`, which is byte-for-byte the single-project
+   * behavior. The injector owns pool registration; a self-built budget registers itself in `start()`.
+   */
+  slots?: SlotBudget;
+  /** This orchestrator's key in the shared pools. Defaults to `tracker.project_id` (else `default`). */
+  projectId?: string;
+  /**
+   * Sink for a rejection that ESCAPES the fire-and-forget poll/bootstrap chains (they are `void`ed,
+   * so without this they land on the process-wide `unhandledRejection` net and kill a multi-project
+   * host over one bad project). Omitted ⇒ the rejection is re-thrown, preserving the single-project
+   * behavior exactly.
+   */
+  onFatal?: (err: unknown) => void;
   /** Injectable clock (tests). */
   now?: () => number;
 }
@@ -97,22 +118,26 @@ const SETUP_STALL_MULTIPLIER = 3;
 
 export class Orchestrator {
   private readonly state: OrchestratorState = createState();
-  // Mutable: swapped atomically by switchProject (live project re-point).
-  private tracker: Tracker;
+  // One orchestrator == one project for its whole lifetime: re-pointing a project's tracker or repo
+  // is `ProjectHost.reopen` (a fresh instance), never a live swap.
+  private readonly tracker: Tracker;
   private readonly backend: CodingAgentBackend;
-  private workspaceManager: IWorkspaceManager;
+  private readonly workspaceManager: IWorkspaceManager;
   private readonly logger: Logger;
   private readonly reload:
     | (() => { config: SymphonyConfig; promptBody: string } | null)
     | undefined;
-  private readonly trackerFactory: ((config: SymphonyConfig) => Tracker) | undefined;
   private readonly mcpConfigFactory:
     | ((config: SymphonyConfig) => McpConfig | undefined)
     | undefined;
-  private readonly workspaceManagerFactory:
-    | ((config: SymphonyConfig) => IWorkspaceManager)
-    | undefined;
+  private readonly onFatal: ((err: unknown) => void) | undefined;
   private readonly now: () => number;
+  /** The concurrency budget this orchestrator admits runs against (shared or self-owned). */
+  private readonly slots: SlotBudget;
+  /** True when {@link slots} was built here (single-project mode): we own its capacity + registration. */
+  private readonly ownsBudget: boolean;
+  /** This instance's key in the pools (per-project accounting + fairness). */
+  private readonly projectId: string;
   private promptBuilder: PromptBuilder;
   private config: SymphonyConfig;
   /** Resolve an attachment asset URL to a local disk path so the agent can Read pasted screenshots. */
@@ -146,10 +171,17 @@ export class Orchestrator {
     this.config = deps.config;
     this.logger = deps.logger ?? noopLogger;
     this.reload = deps.reload;
-    this.trackerFactory = deps.trackerFactory;
     this.mcpConfigFactory = deps.mcpConfigFactory;
-    this.workspaceManagerFactory = deps.workspaceManagerFactory;
+    this.onFatal = deps.onFatal;
     this.now = deps.now ?? (() => Date.now());
+    this.projectId = deps.projectId ?? deps.config.tracker.project_id ?? 'default';
+    this.ownsBudget = deps.slots === undefined;
+    this.slots =
+      deps.slots ??
+      createSlotBudget({
+        impl: deps.config.agent.max_concurrent_agents,
+        plan: deps.config.agent.max_concurrent_plans,
+      });
     this.promptBuilder =
       deps.promptBuilder ??
       new PromptBuilder(
@@ -163,66 +195,70 @@ export class Orchestrator {
     this.mcpConfig = deps.mcpConfig;
   }
 
-  /** The live tracker (swapped by switchProject) — the dashboard reads through this. */
+  /** This project's tracker — the dashboard reads through this. */
   currentTracker(): Tracker {
     return this.tracker;
   }
 
-  /** The live resolved config (reflects switchProject / applyConfig). */
+  /** The live resolved config (reflects the latest hot reload). */
   currentConfig(): SymphonyConfig {
     return this.config;
   }
 
   /**
-   * Apply a new resolved config immediately WITHOUT rebuilding the tracker (settings changes).
-   * Tracker/repo scope changes must go through {@link switchProject}.
+   * Keep a SELF-OWNED budget's capacity in step with the live config (hot reload).
+   * A shared, injected budget is the host's to size — never resized from one project's config.
    */
-  applyConfig(next: SymphonyConfig): void {
-    this.config = next;
+  private syncOwnedBudget(): void {
+    if (!this.ownsBudget) return;
+    this.slots.impl.setCapacity(this.config.agent.max_concurrent_agents);
+    this.slots.plan.setCapacity(this.config.agent.max_concurrent_plans);
   }
 
   /**
-   * Apply a settings change, rebuilding the workspace manager when the workspace mode/repo/root
-   * changed (single_dir ⇄ worktree needs a different manager class + a fresh init). Rebuilds only
-   * when idle: if agents are running the whole workspace change is deferred (config keeps the current
-   * workspace block) so the running manager never mismatches its mode — the persisted change applies
-   * on the next idle settings apply or a restart. Non-workspace settings always apply immediately.
+   * This orchestrator's view for the shared pools: what it wants right now (so a saturated pool can
+   * reserve the next free slot for a starving project) and how to wake it when a slot frees.
+   * The host registers this on the pools when it injects a shared budget; a self-owned budget
+   * registers it in {@link start} and drops it in {@link stop}.
    */
-  async applySettings(next: SymphonyConfig): Promise<void> {
-    return this.enqueue(async () => {
-      const prev = this.config;
-      const wsChanged =
-        prev.workspace.mode !== next.workspace.mode ||
-        prev.workspace.repo !== next.workspace.repo ||
-        prev.workspace.root !== next.workspace.root;
-      if (wsChanged && this.state.running.size > 0) {
-        this.config = { ...next, workspace: prev.workspace };
-        this.logger.info({}, 'workspace settings change deferred until agents are idle');
-        return;
-      }
-      this.config = next;
-      if (wsChanged && this.workspaceManagerFactory) {
-        const mgr = this.workspaceManagerFactory(next);
-        await mgr.init();
-        this.workspaceManager = mgr;
-        this.logger.info(
-          { mode: next.workspace.mode },
-          'workspace manager rebuilt for settings change',
-        );
-      }
-    });
+  slotMember(): SlotMember {
+    return {
+      demand: (kind) =>
+        kind === 'impl' ? this.state.deferredImplDemand : this.state.pendingPlans.length,
+      onSlotFreed: () => this.scheduleTick(0),
+    };
   }
 
   // ---- public lifecycle ----
 
   start(): void {
     this.running = true;
+    // Only a self-owned budget is ours to register on; with an injected one the host owns membership.
+    if (this.ownsBudget) {
+      const member = this.slotMember();
+      this.slots.impl.register(this.projectId, member);
+      this.slots.plan.register(this.projectId, member);
+    }
     void this.enqueue(() => this.startupCleanup())
       .then(() => this.enqueue(() => this.migrateDroppedStates()))
       .then(() => this.enqueue(() => this.rehydratePersistedRunState()))
       .then(() => this.enqueue(() => this.reconcileInterruptedRuns()))
       .then(() => this.detectAgentBinary())
-      .finally(() => this.scheduleTick(0));
+      // The bootstrap steps are individually defensive, but a throw in ANY of them (or in the
+      // scheduleTick below) would otherwise escape this `void`ed chain as an unhandledRejection.
+      .finally(() => this.scheduleTick(0))
+      .catch((e: unknown) => this.reportFatal(e, 'bootstrap'));
+  }
+
+  /**
+   * Route a rejection that escaped a fire-and-forget chain to {@link OrchestratorDeps.onFatal}.
+   * With no sink configured, re-throw so the single-project process keeps its previous behavior
+   * (the CLI's `unhandledRejection` handler reports and exits).
+   */
+  private reportFatal(err: unknown, phase: 'bootstrap' | 'poll'): void {
+    this.logger.error({ phase, error: String(err) }, 'orchestrator chain failed');
+    if (!this.onFatal) throw err;
+    this.onFatal(err);
   }
 
   /**
@@ -412,13 +448,34 @@ export class Orchestrator {
     }
   }
 
-  async stop(): Promise<void> {
+  /**
+   * Stop polling and abort every in-flight run. With `checkpoint`, each running IMPLEMENTATION entry
+   * that did observable work writes a warm-resume checkpoint FIRST — the abort path
+   * (`onWorkerExit` → `aborted`) deliberately skips `rememberResume`, so without this a host closing
+   * a project would throw away the agent session and the next open would cold-restart the task.
+   * Plan/order runs are read-only and carry no resumable work, so they need no checkpoint.
+   */
+  async stop(opts?: { checkpoint?: boolean }): Promise<void> {
     this.running = false;
     this.stopping = true;
+    if (this.ownsBudget) {
+      this.slots.impl.unregister(this.projectId);
+      this.slots.plan.unregister(this.projectId);
+    }
     if (this.state.tickTimer) clearTimeout(this.state.tickTimer);
     this.state.tickTimer = null;
     for (const r of this.state.retryAttempts.values()) clearTimeout(r.timer);
     this.state.retryAttempts.clear();
+    if (opts?.checkpoint) {
+      // Same predicate as the resume-on-failure path: a session is only worth resuming once a tool
+      // ran (`rememberResume` itself no-ops when the run never reported a session id).
+      for (const entry of this.state.running.values()) {
+        if (this.sideEffectSeen(entry)) await this.rememberResume(entry);
+      }
+    }
+    // Entries stay in their maps: each aborted worker's exit handler still runs (via the mutation
+    // queue) and routes through releaseRun/releasePlanRun/releaseOrderRun, which is what returns the
+    // concurrency slots to the pool. Nothing here removes an entry, so nothing here leaks a lease.
     for (const entry of this.state.running.values()) entry.abort.abort();
     for (const entry of this.state.planRuns.values()) entry.run.abort.abort();
     for (const entry of this.state.orderRuns.values()) entry.run.abort.abort();
@@ -431,6 +488,45 @@ export class Orchestrator {
     for (const entry of this.state.planRuns.values())
       await this.persistUsage(entry.run, this.logger);
     await this.queue.catch(() => undefined);
+  }
+
+  /**
+   * Suspend polling WITHOUT the terminal semantics of {@link stop}: in-flight runs keep going and
+   * their exit handlers still take the normal retry/block path (so `stopping` is deliberately NOT
+   * set). Pending retry timers are cancelled and their issues un-claimed, so {@link resumePolling}
+   * re-dispatches them from the tracker instead of stranding them. Used by the host to drain a
+   * project before closing it, and to park a project that hit a fatal error.
+   */
+  pausePolling(): void {
+    this.running = false;
+    if (this.state.tickTimer) clearTimeout(this.state.tickTimer);
+    this.state.tickTimer = null;
+    for (const [id, r] of this.state.retryAttempts) {
+      clearTimeout(r.timer);
+      this.state.claimed.delete(id);
+    }
+    this.state.retryAttempts.clear();
+  }
+
+  /** Undo {@link pausePolling} and poll immediately. */
+  resumePolling(): void {
+    this.running = true;
+    this.scheduleTick(0);
+  }
+
+  /** In-flight runs of every kind (implementation + read-only plan/order). 0 ⇒ safe to tear down. */
+  busyCount(): number {
+    return this.state.running.size + this.state.planRuns.size + this.state.orderRuns.size;
+  }
+
+  /** In-flight read-only PLAN runs (the dashboard's per-project activity row). */
+  planRunCount(): number {
+    return this.state.planRuns.size;
+  }
+
+  /** In-flight read-only ORDER/sequence runs (one per run, not per sequenced ticket). */
+  orderRunCount(): number {
+    return this.state.orderRuns.size;
   }
 
   /** Trigger an immediate poll cycle (coalesced). Returns when it completes. */
@@ -552,7 +648,7 @@ export class Orchestrator {
       const backlog = this.config.tracker.backlog_state;
       if (backlog && issue.state !== backlog)
         return { started: false, reason: `plan is only available for ${backlog} tickets` };
-      const dispatch = async (): Promise<void> => {
+      const dispatch = async (lease: SlotLease): Promise<void> => {
         const fresh = (await this.findIssueById(issueId)) ?? issue;
         await this.persistPlan(issueId, (p) => ({
           ...this.clearedPlan(p),
@@ -560,9 +656,10 @@ export class Orchestrator {
           pendingAsk: null,
         }));
         this.resume(issueId);
-        this.dispatchPlan(fresh, { prompt: planInitialPrompt(fresh, customInstructions) });
+        this.dispatchPlan(fresh, { prompt: planInitialPrompt(fresh, customInstructions) }, lease);
       };
-      if (this.availablePlanSlots() <= 0) {
+      const lease = this.tryAcquirePlanSlot();
+      if (!lease) {
         await this.parkPlan(issueId, 'plan', dispatch, async () => {
           await this.persistPlan(issueId, (p) => ({
             ...this.clearedPlan(p),
@@ -572,7 +669,12 @@ export class Orchestrator {
         });
         return { started: true, queued: true };
       }
-      await dispatch();
+      try {
+        await dispatch(lease);
+      } catch (e) {
+        lease.abandon(); // never installed on a run entry → give the slot back
+        throw e;
+      }
       return { started: true, queued: false };
     });
   }
@@ -615,21 +717,31 @@ export class Orchestrator {
       if (!issue) return { ok: false, reason: 'issue not found' };
       const sessionId = updated?.sessionId;
       const matchedQuestions = matched; // narrowed above (guarded !matched); const keeps the narrowing
-      const dispatch = async (): Promise<void> => {
+      const dispatch = async (lease: SlotLease): Promise<void> => {
         const fresh = (await this.findIssueById(issueId)) ?? issue;
-        this.dispatchPlan(fresh, {
-          prompt: planAnswersPrompt(fresh, matchedQuestions, answers),
-          ...(sessionId !== undefined ? { resumeSessionId: sessionId } : {}),
-        });
+        this.dispatchPlan(
+          fresh,
+          {
+            prompt: planAnswersPrompt(fresh, matchedQuestions, answers),
+            ...(sessionId !== undefined ? { resumeSessionId: sessionId } : {}),
+          },
+          lease,
+        );
       };
-      if (this.availablePlanSlots() <= 0) {
+      const lease = this.tryAcquirePlanSlot();
+      if (!lease) {
         await this.parkPlan(issueId, 'plan', dispatch, async () => {
           await this.persistPlan(issueId, (p) => ({ ...this.basePlan(p), status: 'queued' }));
         });
         this.emitBoardChanged();
         return { ok: true, queued: true };
       }
-      await dispatch();
+      try {
+        await dispatch(lease);
+      } catch (e) {
+        lease.abandon(); // never installed on a run entry → give the slot back
+        throw e;
+      }
       this.emitBoardChanged();
       return { ok: true, queued: false };
     });
@@ -649,21 +761,31 @@ export class Orchestrator {
       const issue = await this.findIssueById(issueId);
       if (!issue) return { ok: false, reason: 'issue not found' };
       const unresolved = plan.comments.filter((c) => !c.resolved);
-      const dispatch = async (): Promise<void> => {
+      const dispatch = async (lease: SlotLease): Promise<void> => {
         const fresh = (await this.findIssueById(issueId)) ?? issue;
         await this.persistPlan(issueId, (p) => ({ ...this.clearedPlan(p), status: 'planning' }));
-        this.dispatchPlan(fresh, {
-          prompt: planRevisionPrompt(fresh, unresolved),
-          ...(plan.sessionId !== undefined ? { resumeSessionId: plan.sessionId } : {}),
-        });
+        this.dispatchPlan(
+          fresh,
+          {
+            prompt: planRevisionPrompt(fresh, unresolved),
+            ...(plan.sessionId !== undefined ? { resumeSessionId: plan.sessionId } : {}),
+          },
+          lease,
+        );
       };
-      if (this.availablePlanSlots() <= 0) {
+      const lease = this.tryAcquirePlanSlot();
+      if (!lease) {
         await this.parkPlan(issueId, 'plan', dispatch, async () => {
           await this.persistPlan(issueId, (p) => ({ ...this.clearedPlan(p), status: 'queued' }));
         });
         return { ok: true, queued: true };
       }
-      await dispatch();
+      try {
+        await dispatch(lease);
+      } catch (e) {
+        lease.abandon(); // never installed on a run entry → give the slot back
+        throw e;
+      }
       return { ok: true, queued: false };
     });
   }
@@ -880,12 +1002,19 @@ export class Orchestrator {
     this.state.pendingAsks.clear();
   }
 
-  /** Launch a plan run: build the per-run plan MCP server (closures over this run) and stream it. */
+  /**
+   * Launch a plan run: build the per-run plan MCP server (closures over this run) and stream it.
+   * `lease` is the read-only pool slot the caller took synchronously; it is installed + claimed here
+   * (this method has no `await`, so the slot is owned by a live entry the instant it is granted).
+   */
   private dispatchPlan(
     issue: NormalizedIssue,
     opts: { prompt: string; resumeSessionId?: string },
+    lease: SlotLease,
   ): void {
     const run = newRunningEntry(issue, 0, this.now());
+    run.lease = lease;
+    lease.claim();
     const control: PlanRunControl = { submitted: false, parkedAskId: null };
     const entry: PlanRunEntry = { run, control, mode: this.config.plan.qa_mode };
     this.state.planRuns.set(issue.id, entry);
@@ -1013,9 +1142,9 @@ export class Orchestrator {
   }
 
   private async onPlanWorkerExit(issueId: string, outcome: PlanOutcome): Promise<void> {
-    const entry = this.state.planRuns.get(issueId);
+    // Removes the entry AND returns its read-only pool slot (which wakes the other projects).
+    const entry = this.releasePlanRun(issueId);
     if (!entry) return;
-    this.state.planRuns.delete(issueId);
     this.scheduleTick(0); // freed a plan slot: drain the next queued plan / resume impl
     this.rejectPendingAsksFor(issueId, 'plan run ended');
     this.state.totals.secondsRunning += (this.now() - entry.run.startedAt) / 1000;
@@ -1182,22 +1311,33 @@ export class Orchestrator {
         createdAt: ts,
         updatedAt: ts,
       });
-      const dispatch = async (): Promise<void> => {
+      const dispatch = async (lease: SlotLease): Promise<void> => {
         await this.persistOrder(runId, () => artifact('ordering'));
-        this.dispatchOrder(runId, sorted, {
-          prompt: orderInitialPrompt(sorted, instructions),
-          ...(instructions !== undefined ? { customInstructions: instructions } : {}),
-        });
+        this.dispatchOrder(
+          runId,
+          sorted,
+          {
+            prompt: orderInitialPrompt(sorted, instructions),
+            ...(instructions !== undefined ? { customInstructions: instructions } : {}),
+          },
+          lease,
+        );
       };
       // No plan slot → park in the queue; else dispatch inline (same call depth as a direct run).
-      if (this.availablePlanSlots() <= 0) {
+      const lease = this.tryAcquirePlanSlot();
+      if (!lease) {
         await this.parkPlan(runId, 'order', dispatch, async () => {
           await this.persistOrder(runId, () => artifact('queued'));
         });
         this.emitBoardChanged();
         return { started: true, runId, queued: true };
       }
-      await dispatch();
+      try {
+        await dispatch(lease);
+      } catch (e) {
+        lease.abandon(); // never installed on a run entry → give the slot back
+        throw e;
+      }
       this.emitBoardChanged();
       return { started: true, runId, queued: false };
     });
@@ -1242,15 +1382,21 @@ export class Orchestrator {
       const resumeSessionId = updated.sessionId;
       const orderInstructions = updated.customInstructions;
       const matchedQuestions = matched; // narrowed above (guarded !matched); const keeps the narrowing
-      const dispatch = async (): Promise<void> => {
+      const dispatch = async (lease: SlotLease): Promise<void> => {
         const sorted = sortForDispatch(issues);
-        this.dispatchOrder(runId, sorted, {
-          prompt: orderAnswersPrompt(matchedQuestions, answers),
-          ...(resumeSessionId !== undefined ? { resumeSessionId } : {}),
-          ...(orderInstructions !== undefined ? { customInstructions: orderInstructions } : {}),
-        });
+        this.dispatchOrder(
+          runId,
+          sorted,
+          {
+            prompt: orderAnswersPrompt(matchedQuestions, answers),
+            ...(resumeSessionId !== undefined ? { resumeSessionId } : {}),
+            ...(orderInstructions !== undefined ? { customInstructions: orderInstructions } : {}),
+          },
+          lease,
+        );
       };
-      if (this.availablePlanSlots() <= 0) {
+      const lease = this.tryAcquirePlanSlot();
+      if (!lease) {
         await this.parkPlan(runId, 'order', dispatch, async () => {
           await this.persistOrder(runId, (p) => ({
             ...this.requireOrder(runId, p),
@@ -1260,7 +1406,12 @@ export class Orchestrator {
         this.emitBoardChanged();
         return { ok: true, queued: true };
       }
-      await dispatch();
+      try {
+        await dispatch(lease);
+      } catch (e) {
+        lease.abandon(); // never installed on a run entry → give the slot back
+        throw e;
+      }
       this.emitBoardChanged();
       return { ok: true, queued: false };
     });
@@ -1287,7 +1438,7 @@ export class Orchestrator {
       if (issues.length < 2) return { ok: false, reason: 'fewer than 2 selected tickets remain' };
       const instructions = customInstructions?.trim() || run.customInstructions;
       const resumeSessionId = run.sessionId;
-      const dispatch = async (): Promise<void> => {
+      const dispatch = async (lease: SlotLease): Promise<void> => {
         await this.persistOrder(runId, (p) => {
           const base = this.requireOrder(runId, p);
           const next: OrderRun = { ...base, status: 'ordering', pendingAsk: null };
@@ -1296,13 +1447,19 @@ export class Orchestrator {
           return next;
         });
         const sorted = sortForDispatch(issues);
-        this.dispatchOrder(runId, sorted, {
-          prompt: orderInitialPrompt(sorted, instructions),
-          ...(resumeSessionId !== undefined ? { resumeSessionId } : {}),
-          ...(instructions !== undefined ? { customInstructions: instructions } : {}),
-        });
+        this.dispatchOrder(
+          runId,
+          sorted,
+          {
+            prompt: orderInitialPrompt(sorted, instructions),
+            ...(resumeSessionId !== undefined ? { resumeSessionId } : {}),
+            ...(instructions !== undefined ? { customInstructions: instructions } : {}),
+          },
+          lease,
+        );
       };
-      if (this.availablePlanSlots() <= 0) {
+      const lease = this.tryAcquirePlanSlot();
+      if (!lease) {
         await this.parkPlan(runId, 'order', dispatch, async () => {
           await this.persistOrder(runId, (p) => ({
             ...this.requireOrder(runId, p),
@@ -1312,7 +1469,12 @@ export class Orchestrator {
         this.emitBoardChanged();
         return { ok: true, queued: true };
       }
-      await dispatch();
+      try {
+        await dispatch(lease);
+      } catch (e) {
+        lease.abandon(); // never installed on a run entry → give the slot back
+        throw e;
+      }
       this.emitBoardChanged();
       return { ok: true, queued: false };
     });
@@ -1477,6 +1639,7 @@ export class Orchestrator {
     runId: string,
     issues: NormalizedIssue[],
     opts: { prompt: string; resumeSessionId?: string; customInstructions?: string },
+    lease: SlotLease,
   ): void {
     const anchor = issues[0] as NormalizedIssue;
     // Synthetic issue whose id === runId so live-log routing (onAgentEvent → logSubscribers by
@@ -1487,6 +1650,9 @@ export class Orchestrator {
       identifier: `order:${runId.slice(0, 8)}`,
     };
     const run = newRunningEntry(syntheticIssue, 0, this.now());
+    // Same contract as dispatchPlan: install + claim the slot before anything can await.
+    run.lease = lease;
+    lease.claim();
     const control: OrderRunControl = { submitted: false, parkedAskId: null };
     const entry: OrderRunEntry = {
       runId,
@@ -1603,9 +1769,9 @@ export class Orchestrator {
   }
 
   private async onOrderWorkerExit(runId: string, outcome: OrderOutcome): Promise<void> {
-    const entry = this.state.orderRuns.get(runId);
+    // Removes the entry AND returns its read-only pool slot (which wakes the other projects).
+    const entry = this.releaseOrderRun(runId);
     if (!entry) return;
-    this.state.orderRuns.delete(runId);
     this.scheduleTick(0); // freed a plan slot: drain the next queued plan / resume impl
     this.rejectPendingAsksForRun(runId, 'ordering run ended');
     this.state.totals.secondsRunning += (this.now() - entry.run.startedAt) / 1000;
@@ -1648,76 +1814,6 @@ export class Orchestrator {
         break;
     }
     this.emitBoardChanged();
-  }
-
-  /**
-   * Live re-point to a different project: rebuild the tracker / MCP / workspace from `next`, abort
-   * every running agent, reset all run state, and resume polling — no process restart. Atomic: the
-   * new workspace is cloned/initialized BEFORE any teardown, so a bad repo aborts the switch with the
-   * current project untouched. In-flight aborted workers find their entry gone on exit (no-op).
-   */
-  async switchProject(next: SymphonyConfig): Promise<{ switched: boolean }> {
-    if (!this.trackerFactory || !this.workspaceManagerFactory) {
-      throw new Error('switchProject requires tracker + workspace factories');
-    }
-    const trackerFactory = this.trackerFactory;
-    const workspaceManagerFactory = this.workspaceManagerFactory;
-    return this.enqueue(async () => {
-      // 1. Build + init the new project first; throws (e.g. bad repo) before we touch live state.
-      const newTracker = trackerFactory(next);
-      const newWorkspace = workspaceManagerFactory(next);
-      await newWorkspace.init();
-      const newMcp = this.mcpConfigFactory ? this.mcpConfigFactory(next) : undefined;
-
-      // 2. Tear down current run state (timers, running agents, all maps + token totals).
-      if (this.state.tickTimer) clearTimeout(this.state.tickTimer);
-      this.state.tickTimer = null;
-      for (const r of this.state.retryAttempts.values()) clearTimeout(r.timer);
-      this.state.retryAttempts.clear();
-      for (const entry of this.state.running.values()) entry.abort.abort();
-      for (const entry of this.state.planRuns.values()) entry.run.abort.abort();
-      for (const entry of this.state.orderRuns.values()) entry.run.abort.abort();
-      this.rejectAllPendingAsks('switching project');
-      this.state.planRuns.clear();
-      this.state.orderRuns.clear();
-      this.state.pendingPlans = [];
-      this.state.running.clear();
-      this.state.claimed.clear();
-      this.state.completed.clear();
-      this.state.continuations.clear();
-      this.state.resumeSessions.clear();
-      this.state.restartResumes.clear();
-      this.state.blocked.clear();
-      this.stopIntents.clear();
-      this.paused.clear();
-      this.mergeFailures.clear();
-      this.state.totals = {
-        inputTokens: 0,
-        outputTokens: 0,
-        totalTokens: 0,
-        cacheReadTokens: 0,
-        cacheCreationTokens: 0,
-        costUsd: 0,
-        secondsRunning: 0,
-      };
-      this.state.rateLimits = null;
-
-      // 3. Swap in the new project and resume.
-      this.tracker = newTracker;
-      this.workspaceManager = newWorkspace;
-      this.mcpConfig = newMcp;
-      this.config = next;
-      await this.startupCleanup();
-      await this.migrateDroppedStates();
-      await this.rehydratePersistedRunState();
-      await this.reconcileInterruptedRuns();
-      this.logger.info(
-        { project_id: next.tracker.project_id, repo: next.workspace.repo },
-        'switched active project',
-      );
-      if (this.running) this.scheduleTick(0);
-      return { switched: true };
-    });
   }
 
   /** Subscribe to a running session's live events; replays the buffer first. Returns unsubscribe. */
@@ -1843,9 +1939,13 @@ export class Orchestrator {
     if (!this.running) return;
     if (this.state.tickTimer) clearTimeout(this.state.tickTimer);
     this.state.tickTimer = setTimeout(() => {
-      void this.enqueue(() => this.cycle()).finally(() => {
-        if (this.running) this.scheduleTick(this.config.polling.interval_ms);
-      });
+      void this.enqueue(() => this.cycle())
+        // `finally` first so a failed cycle still reschedules the next poll; the trailing `catch`
+        // then keeps the rejection off the process-wide unhandledRejection net.
+        .finally(() => {
+          if (this.running) this.scheduleTick(this.config.polling.interval_ms);
+        })
+        .catch((e: unknown) => this.reportFatal(e, 'poll'));
     }, delayMs);
   }
 
@@ -1873,12 +1973,22 @@ export class Orchestrator {
 
       // Read-only plan/order runs get their own pool AND dispatch priority: drain the plan queue
       // before implementation so (in single_dir) queued plans run in the gap a finished impl leaves,
-      // and the next impl waits until they finish (availableImplSlots is 0 while plans are queued/live).
+      // and the next impl waits until they finish (localImplCapacity is 0 while plans are queued/live).
       await this.drainPlanQueue();
 
+      // Gate order matters: reject the ticket on the per-state caps/holds FIRST, so a ticket that
+      // isn't dispatchable here never consumes a slot another project could have used. Only then take
+      // the slot — synchronously, before dispatch()'s first await, so the acquire is atomic.
+      this.state.deferredImplDemand = 0;
       for (const issue of sortForDispatch(candidates)) {
-        if (this.availableImplSlots() <= 0) break;
-        if (this.shouldDispatch(issue)) await this.dispatch(issue, 0);
+        if (!this.shouldDispatch(issue)) continue;
+        const lease = this.tryAcquireImplSlot();
+        if (!lease) {
+          // Signal the pool that this project is starved, so it reserves the next freed slot for us.
+          this.state.deferredImplDemand = 1;
+          break;
+        }
+        await this.dispatch(issue, 0, lease);
       }
     } finally {
       this.state.pollCheckInProgress = false;
@@ -1891,13 +2001,14 @@ export class Orchestrator {
     if (!next) return;
     const cur = this.config;
     const r = next.config;
-    // Project/repo scope (tracker.project_id/data_root + workspace.mode/repo/root) is owned by
-    // switchProject (and applySettings for mode). A hot reload applies everything else — agent,
-    // polling, states, hooks, prompt — but never re-points the active project or workspace topology
-    // out from under the live tracker/workspace manager (a plain config swap wouldn't rebuild them,
-    // and a stale reload mid-switch must not revert the switch).
+    // Project/repo scope (tracker.project_id/data_root + workspace.mode/repo/root + logs_root) is
+    // pinned for this instance's lifetime — changing it means `ProjectHost.reopen` (a fresh
+    // orchestrator over a fresh tracker + workspace manager). A hot reload applies everything else —
+    // agent, polling, states, hooks, prompt — but never re-points the project or workspace topology
+    // out from under the live tracker/workspace manager (a plain config swap wouldn't rebuild them).
     this.config = {
       ...r,
+      logs_root: cur.logs_root,
       tracker: {
         ...r.tracker,
         ...(cur.tracker.project_id !== undefined ? { project_id: cur.tracker.project_id } : {}),
@@ -1921,20 +2032,55 @@ export class Orchestrator {
     // Rebuild the MCP config so the tool executors' captured config (settable states, the
     // escalation floor = agent.default_profile) tracks the reload — the worker resolves profiles
     // from the live config, and a stale executor floor would disagree with it. Runs only on an
-    // actual file change (reload() returned a new config), same factory switchProject uses.
+    // actual file change (reload() returned a new config).
     if (this.mcpConfigFactory) this.mcpConfig = this.mcpConfigFactory(this.config);
+    // A hot reload can change the concurrency caps; a self-owned pool must follow them.
+    this.syncOwnedBudget();
+  }
+
+  // ---- run teardown (the ONLY places a run leaves its map) ----
+
+  /**
+   * Remove a running implementation entry and return its concurrency slot. Every removal from
+   * `state.running` goes through here — a removal that skipped it would leak a global slot.
+   */
+  private releaseRun(issueId: string): RunningEntry | undefined {
+    const entry = this.state.running.get(issueId);
+    if (!entry) return undefined;
+    this.state.running.delete(issueId);
+    entry.lease?.release();
+    return entry;
+  }
+
+  /** {@link releaseRun} for the read-only plan track (keyed by issue id). */
+  private releasePlanRun(issueId: string): PlanRunEntry | undefined {
+    const entry = this.state.planRuns.get(issueId);
+    if (!entry) return undefined;
+    this.state.planRuns.delete(issueId);
+    entry.run.lease?.release();
+    return entry;
+  }
+
+  /** {@link releaseRun} for the read-only Sequence track (keyed by run id). */
+  private releaseOrderRun(runId: string): OrderRunEntry | undefined {
+    const entry = this.state.orderRuns.get(runId);
+    if (!entry) return undefined;
+    this.state.orderRuns.delete(runId);
+    entry.run.lease?.release();
+    return entry;
   }
 
   // ---- dispatch decisions ----
 
   /**
-   * Free IMPLEMENTATION slots (the writers — {@link worker}). In single_dir the agent works directly
-   * in the ONE shared repo dir, so impl runs 1-at-a-time AND never overlaps a read-only plan/order run
-   * in that dir; a non-empty plan queue also holds impl back so queued plans drain FIRST (plan
-   * priority). In worktree each impl run gets its own worktree, so the pool is independent of plans
-   * (up to `max_concurrent_agents`).
+   * This project's own structural clamp on IMPLEMENTATION runs (the writers — {@link worker}),
+   * pool-free. In single_dir the agent works directly in the ONE shared repo dir, so impl runs
+   * 1-at-a-time AND never overlaps a read-only plan/order run in that dir; a non-empty plan queue also
+   * holds impl back so queued plans drain FIRST (plan priority). In worktree each impl run gets its own
+   * worktree, so the clamp is just this project's `max_concurrent_agents` (never above the pool's own
+   * capacity) minus what it already runs.
    */
-  private availableImplSlots(): number {
+  private localImplCapacity(): number {
     if (this.config.workspace.mode === 'single_dir') {
       const planBusy =
         this.state.planRuns.size > 0 ||
@@ -1942,33 +2088,77 @@ export class Orchestrator {
         this.state.pendingPlans.length > 0;
       return this.state.running.size > 0 || planBusy ? 0 : 1;
     }
-    return Math.max(this.config.agent.max_concurrent_agents - this.state.running.size, 0);
+    const cap = Math.min(this.config.agent.max_concurrent_agents, this.slots.impl.capacity());
+    return Math.max(cap - this.state.running.size, 0);
   }
 
   /**
-   * Free READ-ONLY plan/order slots. These runs never write the tree (permissionMode:'plan'), so they
-   * get their OWN pool of size `max_concurrent_plans` (an order run holds ONE slot regardless of how
-   * many tickets it sequences). In single_dir they still share the one repo dir with the writer, so no
-   * plan may START while an implementation runs (exclusivity); once impl is idle, up to the cap run in
-   * parallel. In worktree the pool is fully independent of implementation runs.
+   * Free IMPLEMENTATION slots for this project: the local clamp AND this project's fairness-adjusted
+   * share of the (possibly shared) global pool. A read-only HINT for reporting/park decisions —
+   * admission always goes through {@link tryAcquireImplSlot}, whose acquire is synchronous and
+   * therefore atomic across orchestrators. Public so a host/dashboard can render free capacity.
    */
-  private availablePlanSlots(): number {
+  availableImplSlots(): number {
+    return Math.min(this.localImplCapacity(), this.slots.impl.availableFor(this.projectId));
+  }
+
+  /**
+   * This project's own structural clamp on READ-ONLY plan/order runs. These runs never write the tree
+   * (permissionMode:'plan'), so they get their OWN pool of size `max_concurrent_plans` (an order run
+   * holds ONE slot regardless of how many tickets it sequences). In single_dir they still share the one
+   * repo dir with the writer, so no plan may START while an implementation runs (exclusivity); once
+   * impl is idle, up to the cap run in parallel. In worktree the pool is fully independent of
+   * implementation runs.
+   */
+  private localPlanCapacity(): number {
     if (this.config.workspace.mode === 'single_dir' && this.state.running.size > 0) return 0;
+    const cap = Math.min(this.config.agent.max_concurrent_plans, this.slots.plan.capacity());
     const running = this.state.planRuns.size + this.state.orderRuns.size;
-    return Math.max(this.config.agent.max_concurrent_plans - running, 0);
+    return Math.max(cap - running, 0);
+  }
+
+  /** Free READ-ONLY plan/order slots for this project. A hint, like {@link availableImplSlots}. */
+  availablePlanSlots(): number {
+    return Math.min(this.localPlanCapacity(), this.slots.plan.availableFor(this.projectId));
+  }
+
+  /**
+   * Take one implementation slot, or null when this project has no room (local clamp) or the pool
+   * won't grant one. SYNCHRONOUS by contract: callers must acquire before their first `await`.
+   */
+  private tryAcquireImplSlot(): SlotLease | null {
+    return this.localImplCapacity() > 0 ? this.slots.impl.tryAcquire(this.projectId) : null;
+  }
+
+  /**
+   * {@link tryAcquireImplSlot} for the read-only plan/order pool. The granted slot is only *owned*
+   * once `dispatchPlan`/`dispatchOrder` installs it on a run entry, so every call site wraps its
+   * dispatch closure and calls `lease.abandon()` if it throws first (a no-op once claimed).
+   */
+  private tryAcquirePlanSlot(): SlotLease | null {
+    return this.localPlanCapacity() > 0 ? this.slots.plan.tryAcquire(this.projectId) : null;
   }
 
   /**
    * Dispatch queued plan/order runs (FIFO) up to the free read-only pool. Called before the impl loop
    * in {@link cycle} (plan priority) and re-run whenever a slot frees (worker exit → scheduleTick(0)).
+   * The slot is taken BEFORE the entry is shifted off the queue, so a failed dispatch gives it back
+   * (`abandon` — a no-op once the run entry claimed it).
    */
   private async drainPlanQueue(): Promise<void> {
-    while (this.state.pendingPlans.length > 0 && this.availablePlanSlots() > 0) {
+    for (;;) {
+      if (this.state.pendingPlans.length === 0) break;
+      const lease = this.tryAcquirePlanSlot();
+      if (!lease) break;
       const next = this.state.pendingPlans.shift();
-      if (!next) break;
+      if (!next) {
+        lease.abandon();
+        break;
+      }
       try {
-        await next.dispatch();
+        await next.dispatch(lease);
       } catch (e) {
+        lease.abandon();
         this.logger.warn({ key: next.key, error: String(e) }, 'queued plan dispatch failed');
       }
     }
@@ -1983,15 +2173,16 @@ export class Orchestrator {
 
   /**
    * Park a plan/order dispatch in the queue (persisting `queued` via `persistQueued` so the UI reflects
-   * it). Called ONLY when {@link availablePlanSlots} is 0 — the immediate-dispatch path stays inline at
-   * each call site (`if (availablePlanSlots() <= 0) park; else await dispatch()`), so a directly
-   * dispatched run fires its worker at the same call depth as a non-queued run and the operator flow's
-   * timing is unchanged. `dispatch` is re-invoked verbatim at drain time. Deduped by `key`.
+   * it). Called ONLY when {@link tryAcquirePlanSlot} returned null — the immediate-dispatch path stays
+   * inline at each call site (`const lease = tryAcquirePlanSlot(); if (!lease) park; else await
+   * dispatch(lease)`), so a directly dispatched run fires its worker at the same call depth as a
+   * non-queued run and the operator flow's timing is unchanged. `dispatch` is re-invoked verbatim at
+   * drain time, with the slot the drain loop acquired. Deduped by `key`.
    */
   private async parkPlan(
     key: string,
     kind: 'plan' | 'order',
-    dispatch: () => Promise<void>,
+    dispatch: (lease: SlotLease) => Promise<void>,
     persistQueued: () => Promise<void>,
   ): Promise<void> {
     if (this.state.pendingPlans.some((p) => p.key === key)) return;
@@ -2110,8 +2301,16 @@ export class Orchestrator {
     }
   }
 
-  private async dispatch(issue: NormalizedIssue, attempt: number): Promise<void> {
+  /**
+   * Start a worker for `issue`. `lease` is the concurrency slot the caller took SYNCHRONOUSLY at its
+   * decision point; it is installed on the run entry and claimed here, still before the first `await`,
+   * so the slot can never be double-granted. Everything after that runs under a guard that releases
+   * the entry (and with it the slot) if setup throws.
+   */
+  private async dispatch(issue: NormalizedIssue, attempt: number, lease: SlotLease): Promise<void> {
     const entry = newRunningEntry(issue, attempt, this.now());
+    entry.lease = lease;
+    lease.claim();
     this.state.running.set(issue.id, entry);
     this.state.claimed.add(issue.id);
     this.state.retryAttempts.delete(issue.id);
@@ -2131,51 +2330,58 @@ export class Orchestrator {
       this.state.continuations.set(issue.id, issueResume.continuations);
     // attempt 0 starts cold; re-dispatches (continuation / failure retry) resume the carried session.
     if (attempt === 0 && !warmResume) this.state.resumeSessions.delete(issue.id);
-    if (attempt === 0) await this.markInProgressOnPickup(issue, entry);
-    // Starting a run invalidates any prior persisted resume checkpoint; a later rememberResume writes
-    // a fresh one if the task parks again with progress.
-    await this.persistResume(issue.id, null);
-    const resumeSessionId =
-      warmResume ?? (attempt > 0 ? this.state.resumeSessions.get(issue.id) : undefined);
+    // From here on we await: a throw before the worker is launched would strand the running entry
+    // (and with it the global slot), so unwind it explicitly and re-raise.
+    try {
+      if (attempt === 0) await this.markInProgressOnPickup(issue, entry);
+      // Starting a run invalidates any prior persisted resume checkpoint; a later rememberResume
+      // writes a fresh one if the task parks again with progress.
+      await this.persistResume(issue.id, null);
+      const resumeSessionId =
+        warmResume ?? (attempt > 0 ? this.state.resumeSessions.get(issue.id) : undefined);
 
-    const log = this.logger.child({ issue_id: issue.id, issue_identifier: issue.identifier });
-    log.info({ attempt, ...(resumeSessionId ? { resuming: true } : {}) }, 'dispatching issue');
+      const log = this.logger.child({ issue_id: issue.id, issue_identifier: issue.identifier });
+      log.info({ attempt, ...(resumeSessionId ? { resuming: true } : {}) }, 'dispatching issue');
 
-    const ctx = {
-      issue,
-      attempt: attempt === 0 ? null : attempt,
-      signal: entry.abort.signal,
-      emit: (ev: AgentEvent) => this.onAgentEvent(entry, ev),
-      onSession: (sid: string) => {
-        entry.sessionId = sid;
-      },
-      onWorktree: (p: string) => {
-        entry.workspacePath = p;
-      },
-      onProcess: (info: { pid?: number; tmuxSession?: string }) => {
-        if (info.pid !== undefined) entry.pid = info.pid;
-        if (info.tmuxSession !== undefined) entry.tmuxSession = info.tmuxSession;
-      },
-      ...(resumeSessionId !== undefined ? { resumeSessionId } : {}),
-    };
-    // Seed the running entry's sessionId too, so the dashboard shows continuity immediately.
-    if (resumeSessionId !== undefined) entry.sessionId = resumeSessionId;
+      const ctx = {
+        issue,
+        attempt: attempt === 0 ? null : attempt,
+        signal: entry.abort.signal,
+        emit: (ev: AgentEvent) => this.onAgentEvent(entry, ev),
+        onSession: (sid: string) => {
+          entry.sessionId = sid;
+        },
+        onWorktree: (p: string) => {
+          entry.workspacePath = p;
+        },
+        onProcess: (info: { pid?: number; tmuxSession?: string }) => {
+          if (info.pid !== undefined) entry.pid = info.pid;
+          if (info.tmuxSession !== undefined) entry.tmuxSession = info.tmuxSession;
+        },
+        ...(resumeSessionId !== undefined ? { resumeSessionId } : {}),
+      };
+      // Seed the running entry's sessionId too, so the dashboard shows continuity immediately.
+      if (resumeSessionId !== undefined) entry.sessionId = resumeSessionId;
 
-    void runWorker(
-      {
-        tracker: this.tracker,
-        workspaceManager: this.workspaceManager,
-        promptBuilder: this.promptBuilder,
-        backend: this.backend,
-        config: this.config,
-        ...(this.mcpConfig !== undefined ? { mcpConfig: this.mcpConfig } : {}),
-      },
-      ctx,
-    ).then(
-      (outcome) => this.enqueue(() => this.onWorkerExit(issue.id, outcome)),
-      (err) =>
-        this.enqueue(() => this.onWorkerExit(issue.id, { kind: 'failed', error: String(err) })),
-    );
+      void runWorker(
+        {
+          tracker: this.tracker,
+          workspaceManager: this.workspaceManager,
+          promptBuilder: this.promptBuilder,
+          backend: this.backend,
+          config: this.config,
+          ...(this.mcpConfig !== undefined ? { mcpConfig: this.mcpConfig } : {}),
+        },
+        ctx,
+      ).then(
+        (outcome) => this.enqueue(() => this.onWorkerExit(issue.id, outcome)),
+        (err) =>
+          this.enqueue(() => this.onWorkerExit(issue.id, { kind: 'failed', error: String(err) })),
+      );
+    } catch (e) {
+      this.releaseRun(issue.id);
+      throw e;
+    }
   }
 
   private onAgentEvent(entry: RunningEntry, ev: AgentEvent): void {
@@ -2208,9 +2414,9 @@ export class Orchestrator {
   // ---- worker exit ----
 
   private async onWorkerExit(issueId: string, outcome: WorkerOutcome): Promise<void> {
-    const entry = this.state.running.get(issueId);
+    // Removes the entry AND returns its concurrency slot to the pool (which wakes the other projects).
+    const entry = this.releaseRun(issueId);
     if (!entry) return;
-    this.state.running.delete(issueId);
     this.state.totals.secondsRunning += (this.now() - entry.startedAt) / 1000;
     // A slot freed: re-cycle now (no-op during shutdown) so queued plans drain with priority and the
     // next impl dispatches immediately instead of waiting for the poll interval.
@@ -2509,11 +2715,13 @@ export class Orchestrator {
       this.state.continuations.delete(issueId);
       return;
     }
-    if (this.availableImplSlots() > 0) {
-      await this.dispatch(fresh, r.attempt);
-    } else {
-      this.scheduleRetry(fresh, r.attempt, 'failure', 'no available orchestrator slots');
+    // Take the slot synchronously (the fetch above already yielded) — same admission path as cycle().
+    const lease = this.tryAcquireImplSlot();
+    if (lease) {
+      await this.dispatch(fresh, r.attempt, lease);
+      return;
     }
+    this.scheduleRetry(fresh, r.attempt, 'failure', 'no available orchestrator slots');
   }
 
   // ---- reconciliation ----

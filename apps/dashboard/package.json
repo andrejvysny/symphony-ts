@@ -17,6 +17,7 @@
     "dev": "tsup --watch",
     "dev:client": "vite -c client/vite.config.ts",
     "test": "vitest run --passWithNoTests",
+    "typecheck": "tsc --noEmit && tsc -p client --noEmit",
     "clean": "rm -rf dist"
   },
   "dependencies": {
@@ -27,6 +28,8 @@
   },
   "devDependencies": {
     "@preact/preset-vite": "^2.10.5",
+    "@testing-library/preact": "^3.2.4",
+    "happy-dom": "^20.11.1",
     "preact": "^10.29.2",
     "vite": "^8.0.14"
   }

@@ -42,7 +42,7 @@ function isSocketLive(socketPath: string): Promise<boolean> {
  * orchestrator process — making the orchestrator the single writer of the file store (no
  * cross-process file locking). The in-process SDK backend never uses this; it calls the same
  * executors directly. `resolveTools` is invoked per request so the bridge always targets the
- * CURRENT project (it follows `switchProject`).
+ * owning project's CURRENT tracker (it follows a hot reload).
  *
  * Line protocol (newline-delimited JSON): request `{ id, tool, input }` → response
  * `{ id, result: { success, output } }`, where `output` is the tool's JSON string.
@@ -122,8 +122,8 @@ export async function startTrackerBridge(opts: {
       await listen(server, socketPath); // retry once; propagate if it still fails
     } else {
       throw new Error(
-        `tracker bridge: another Symphony instance is already running on ${socketPath} ` +
-          `(same data_root). Stop it first, or use a different tracker.data_root.`,
+        `tracker bridge: ${socketPath} is already in use by a live listener. Stop that process ` +
+          `first, or use a different tracker.data_root.`,
       );
     }
   }

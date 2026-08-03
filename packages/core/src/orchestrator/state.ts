@@ -1,6 +1,7 @@
 import type { OrderToolDeps, PlanToolDeps } from '@symphony/agent-backends';
 import type { AgentEvent } from '@symphony/agent-backends';
 import type { NormalizedIssue } from '@symphony/shared';
+import type { SlotLease } from '../host/slot-pool.js';
 import type { OrderRunControl } from './order-worker.js';
 import type { PlanRunControl } from './plan-worker.js';
 import { emptyTokenState, type TokenState } from './token-accounting.js';
@@ -32,6 +33,14 @@ export interface RunningEntry {
   /** Set once this run's token usage has been persisted, so a stop-flush + exit handler don't
    * double-count (persistUsage accumulates prior+delta, so it must run at most once per run). */
   usageFlushed?: boolean;
+  /**
+   * The global concurrency slot this run holds. Acquired SYNCHRONOUSLY at the dispatch decision
+   * point and installed here before the first `await`, so no two projects can observe the same free
+   * slot. Released exactly once, by the orchestrator's `releaseRun`/`releasePlanRun`/`releaseOrderRun`
+   * helpers — the only places a run is removed from `running`/`planRuns`/`orderRuns`. Plan and order
+   * runs wrap a {@link RunningEntry}, so their lease lives here too.
+   */
+  lease?: SlotLease;
 }
 
 export interface BlockedEntry {
@@ -43,8 +52,9 @@ export interface BlockedEntry {
 
 /**
  * A live plan run (the read-only "Plan" track, parallel to execution). Wraps a {@link RunningEntry}
- * (so it reuses the same event buffer / token accounting / live-log streaming) plus the shared
- * control flags the MCP tool executors flip, and the run's resolved Q&A mode.
+ * (so it reuses the same event buffer / token accounting / live-log streaming — including its
+ * {@link RunningEntry.lease}, the read-only pool slot this run holds) plus the shared control flags
+ * the MCP tool executors flip, and the run's resolved Q&A mode.
  */
 export interface PlanRunEntry {
   run: RunningEntry;
@@ -57,8 +67,9 @@ export interface PlanRunEntry {
 /**
  * A live ordering run (the Sequence track, parallel to execution + plan). Like {@link PlanRunEntry}
  * it wraps a {@link RunningEntry} (whose synthetic issue's id === `runId`, so live-log routing keys
- * by the run, not a ticket) plus the shared control flags + resolved Q&A mode, and remembers the
- * selected subset + operator instructions for re-runs.
+ * by the run, not a ticket — and which carries this run's {@link RunningEntry.lease}) plus the shared
+ * control flags + resolved Q&A mode, and remembers the selected subset + operator instructions for
+ * re-runs.
  */
 export interface OrderRunEntry {
   runId: string;
@@ -77,11 +88,15 @@ export interface OrderRunEntry {
  * (a FIFO) until one frees, then dispatched. `dispatch` is a closure that re-fetches the issue(s) at
  * drain time and calls `dispatchPlan`/`dispatchOrder`. In-memory only (a restart resets any persisted
  * `queued` status; the operator re-triggers). `key` = issue id (plan) or run id (order), for dedup.
+ *
+ * `dispatch` receives the {@link SlotLease} the drain loop acquired for it: the slot is taken
+ * synchronously before the closure runs (which awaits tracker I/O), and the closure hands it to
+ * `dispatchPlan`/`dispatchOrder` to install on the run entry.
  */
 export interface PendingPlan {
   key: string;
   kind: 'plan' | 'order';
-  dispatch: () => Promise<void>;
+  dispatch: (lease: SlotLease) => Promise<void>;
 }
 
 /**
@@ -149,6 +164,11 @@ export interface OrchestratorState {
   pendingPlans: PendingPlan[];
   /** Live-mode `symphony_ask` calls awaiting an operator answer, keyed by ask id. */
   pendingAsks: Map<string, PendingAsk>;
+  /**
+   * Candidates the last cycle wanted but couldn't dispatch for lack of a slot — the SlotPool demand
+   * signal; 0 when the last loop completed unstarved.
+   */
+  deferredImplDemand: number;
   totals: Totals;
   rateLimits: unknown | null;
   pollCheckInProgress: boolean;
@@ -169,6 +189,7 @@ export function createState(): OrchestratorState {
     orderRuns: new Map(),
     pendingPlans: [],
     pendingAsks: new Map(),
+    deferredImplDemand: 0,
     totals: {
       inputTokens: 0,
       outputTokens: 0,

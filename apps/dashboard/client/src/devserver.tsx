@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useState } from 'preact/hooks';
-import { api, type DevServerStatus } from './api.js';
+import { useProjectApi } from './api-context.js';
+import type { DevServerStatus } from './api.js';
 import { PulseDot } from './util.js';
 
 /**
- * Top-bar controls for the active project's local dev-server: a status dot, a Start/Stop button, and
- * (when running with a configured URL) an "Open" link. Self-polls status every 3s and refetches
- * immediately after a start/stop. Renders nothing until the active project has a dev-server configured.
+ * Top-bar controls for the SELECTED project's local dev-server: a status dot, a Start/Stop button,
+ * and (when running with a configured URL) an "Open" link. Self-polls status every 3s and refetches
+ * immediately after a start/stop. Renders nothing until that project has a dev server configured.
+ *
+ * Scoped through `useProjectApi()`, and keyed on `api.projectId` so switching projects re-polls the
+ * new project's dev server rather than showing the previous one's state.
  */
 export function DevServerControls() {
+  const api = useProjectApi();
   const [status, setStatus] = useState<DevServerStatus | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -17,14 +22,15 @@ export function DevServerControls() {
         .devServerStatus()
         .then(setStatus)
         .catch(() => undefined),
-    [],
+    [api],
   );
 
   useEffect(() => {
+    setStatus(null);
     void load();
     const t = setInterval(() => void load(), 3000);
     return () => clearInterval(t);
-  }, [load]);
+  }, [load, api.projectId]);
 
   if (!status?.configured) return null;
 

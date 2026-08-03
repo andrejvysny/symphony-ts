@@ -94,6 +94,23 @@ export class WorkflowStore {
     return this.current;
   }
 
+  /**
+   * The raw (pre-resolution) LAYER this file contributes to a composed config: a clone of the last
+   * read front matter, the directory relative paths in it resolve against, and the prompt body.
+   *
+   * Additive, for the multi-project host (`host/project-config.ts` merges a global layer with a
+   * per-project one BEFORE parse+resolve). {@link snapshot} only exposes the already-resolved
+   * config, which cannot be merged with another file's layer. Object identity of {@link snapshot}
+   * is the change signal — `current`, `rawFrontMatter` and `body` are always replaced together.
+   */
+  rawLayer(): { raw: RawFrontMatter; dir: string; body: string } {
+    return {
+      raw: structuredClone(this.rawFrontMatter),
+      dir: path.dirname(path.resolve(this.filePath)),
+      body: this.body,
+    };
+  }
+
   /** Force a reload check now (used by tests and operational triggers). */
   async reloadNow(): Promise<void> {
     await this.checkReload();

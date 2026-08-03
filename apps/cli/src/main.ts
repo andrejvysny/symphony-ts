@@ -4,28 +4,27 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   acquireInstanceLock,
-  buildBackend,
-  buildDashboardSource,
-  buildMcpConfig,
+  buildDashboardHost,
   buildTracker,
-  buildWorkspaceManager,
-  DevServerManager,
-  hasActiveProject,
+  composeProjectConfig,
   createLogger,
   type InstanceLock,
   type Logger,
-  loadConfig,
-  Orchestrator,
-  PromptBuilder,
-  startTrackerBridge,
-  type TrackerBridge,
-  trackerSocketPath,
+  migrateLegacyWorkflow,
+  ProjectHost,
   WORKFLOW_TEMPLATE,
   WorkflowStore,
 } from '@symphony/core';
 import { startDashboard } from '@symphony/dashboard';
-import { FileTracker, makeFileSemanticTools, supportsIssueCreation } from '@symphony/tracker';
+import { supportsIssueCreation } from '@symphony/tracker';
 import { openBrowser } from './open-browser.js';
+import {
+  findProjectForCwd,
+  gitToplevel,
+  resolveTicketProject,
+  resolveWorkflowSource,
+  type WorkflowSource,
+} from './startup.js';
 import { runUpdate } from './update.js';
 
 // Single source of truth for the printed name+version: the published package.json shipped next to
@@ -76,12 +75,62 @@ function parseArgs(argv: string[]): Args {
   return { positionals, flags };
 }
 
-function workflowPath(args: Args): string {
+/**
+ * Plain stderr logger for the one-shot subcommands: their stdout is the RESULT (parseable), so
+ * diagnostics must not land there. The orchestrator keeps the real pino logger.
+ */
+const stderrLogger: Logger = {
+  info: (_f, msg) => process.stderr.write(`symphony: ${msg}\n`),
+  warn: (_f, msg) => process.stderr.write(`symphony: ${msg}\n`),
+  error: (_f, msg) => process.stderr.write(`symphony: ${msg}\n`),
+  child: () => stderrLogger,
+};
+
+/**
+ * The config file this invocation loads (see `startup.ts`), with the one-time legacy hoist already
+ * applied when a `./WORKFLOW.md` in the cwd triggered it. Shared by `runOrchestrator` and
+ * `ticket create` so both always agree on which registry they are talking about.
+ *
+ * `quiet` drops the routine "using <file>" line (a one-shot subcommand shouldn't narrate); a real
+ * migration is always reported, because it rewrote the operator's config.
+ */
+function workflowSource(
+  args: Args,
+  logger: Logger,
+  opts: { quiet?: boolean } = {},
+): WorkflowSource {
   const explicit = args.flags.get('workflow');
-  if (typeof explicit === 'string') return path.resolve(explicit);
-  const firstPositional = args.positionals[0];
-  if (firstPositional && firstPositional.endsWith('.md')) return path.resolve(firstPositional);
-  return path.resolve('WORKFLOW.md');
+  const positional = args.positionals[0];
+  const source = resolveWorkflowSource({
+    ...(typeof explicit === 'string' ? { explicit } : {}),
+    ...(typeof positional === 'string' ? { positional } : {}),
+  });
+  if (source.mode === 'legacy' && source.legacyPath !== undefined) {
+    const result = migrateLegacyWorkflow({
+      legacyPath: source.legacyPath,
+      globalPath: source.path,
+      logger,
+    });
+    if (result.migrated) {
+      logger.warn(
+        { legacy: source.legacyPath, global: source.path },
+        "one-time migration: this repo's ./WORKFLOW.md was hoisted into the global registry",
+      );
+      for (const note of result.notes) logger.warn({}, `  · ${note}`);
+      logger.warn(
+        {},
+        `  · ${source.legacyPath} was NOT modified — it now serves as this project's per-project overrides + prompt`,
+      );
+    } else if (result.reason !== undefined && !opts.quiet) {
+      logger.info({ legacy: source.legacyPath }, `no legacy hoist needed: ${result.reason}`);
+    }
+  }
+  if (!opts.quiet)
+    logger.info(
+      { file: source.path, mode: source.mode },
+      `using ${source.path} (${source.reason})`,
+    );
+  return source;
 }
 
 async function runInit(args: Args): Promise<void> {
@@ -107,23 +156,46 @@ async function runTicketCreate(args: Args): Promise<void> {
   const title = args.positionals[2]; // ticket create <title>
   if (!title) {
     process.stderr.write(
-      'usage: symphony ticket create "<title>" [--desc ..] [--state ..] [--priority N]\n',
+      'usage: symphony ticket create "<title>" [--project <id>] [--desc ..] [--state ..] [--priority N]\n',
     );
     process.exitCode = 1;
     return;
   }
-  const wf = workflowPath(args);
-  if (!existsSync(wf)) {
+  const source = workflowSource(args, stderrLogger, { quiet: true });
+  if (!existsSync(source.path)) {
     process.stderr.write(
-      `symphony: no WORKFLOW.md at ${wf}\n` +
-        `Run \`symphony init\` to create one, then \`symphony --port 4500\` and create a project ` +
-        `in the dashboard before adding tickets.\n`,
+      `symphony: no WORKFLOW.md at ${source.path}\n` +
+        `Run \`symphony --port 4500\` and use "+ New project" to register a project before adding ` +
+        `tickets (or \`symphony init\` to scaffold a config first).\n`,
     );
     process.exitCode = 1;
     return;
   }
-  const { config } = await loadConfig(wf);
-  const tracker = buildTracker(config);
+  const store = new WorkflowStore(source.path);
+  const { config } = await store.load();
+  const cwd = process.cwd();
+  const requested = args.flags.get('project');
+  const toplevel = gitToplevel(cwd);
+  const picked = resolveTicketProject({
+    projects: config.projects,
+    global: store.rawLayer(),
+    ...(typeof requested === 'string' ? { requested } : {}),
+    cwd,
+    ...(toplevel !== undefined ? { toplevel } : {}),
+  });
+  if (!picked.ok) {
+    process.stderr.write(`symphony: ${picked.error}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  // The project's OWN effective config (registry entry over the global layer) — so the ticket lands
+  // in the right `<data_root>/projects/<id>` with the right identifier + state names.
+  const { config: projectConfig } = composeProjectConfig({
+    projectId: picked.entry.project_id,
+    entry: picked.entry,
+    global: store.rawLayer(),
+  });
+  const tracker = buildTracker(projectConfig);
   if (!supportsIssueCreation(tracker)) {
     process.stderr.write(`tracker "${tracker.kind}" does not support issue creation\n`);
     process.exitCode = 1;
@@ -138,7 +210,42 @@ async function runTicketCreate(args: Args): Promise<void> {
     ...(typeof state === 'string' ? { stateName: state } : {}),
     ...(typeof priority === 'string' ? { priority: Number(priority) } : {}),
   });
-  process.stdout.write(`created ${issue.identifier} (${issue.id})\n`);
+  process.stdout.write(
+    `created ${issue.identifier} (${issue.id}) in project ${picked.entry.project_id} (${picked.how})\n`,
+  );
+}
+
+/**
+ * Convenience rule for `cd my-repo && symphony`: if the cwd (or its git toplevel) IS a registered
+ * project's repo, open that project. Idempotent — `ProjectHost.open` no-ops when it is already open
+ * and persists `open: true` so the next boot restores it. No match ⇒ nothing happens; the dashboard's
+ * project picker is the fallback.
+ */
+async function openProjectForCwd(
+  host: ProjectHost,
+  store: WorkflowStore,
+  logger: Logger,
+): Promise<void> {
+  const cwd = process.cwd();
+  const toplevel = gitToplevel(cwd);
+  const entry = findProjectForCwd(host.globalConfig().projects, store.rawLayer(), {
+    cwd,
+    ...(toplevel !== undefined ? { toplevel } : {}),
+  });
+  if (!entry) return;
+  if (host.isOpen(entry.project_id)) return;
+  try {
+    await host.open(entry.project_id);
+    logger.info(
+      { project_id: entry.project_id, cwd },
+      `opened ${entry.project_id} (started inside its repo)`,
+    );
+  } catch (e) {
+    logger.warn(
+      { project_id: entry.project_id, error: String(e) },
+      'could not open the project this cwd belongs to',
+    );
+  }
 }
 
 let activeLogger: Logger | undefined;
@@ -146,22 +253,21 @@ let activeLogger: Logger | undefined;
 async function runOrchestrator(args: Args): Promise<void> {
   const logger = createLogger({ pretty: !args.flags.has('json-logs') });
   activeLogger = logger;
-  const wf = workflowPath(args);
-  // Zero-config: a missing WORKFLOW.md loads defaults (no active project) so the dashboard can drive
-  // setup. Creating a project there writes the file back via the store.
+  const source = workflowSource(args, logger);
+  const wf = source.path;
+  // Zero-config: a missing WORKFLOW.md loads defaults (no registered projects) so the dashboard can
+  // drive setup. Creating a project there writes the file back via the store.
   const store = new WorkflowStore(wf, { logger, allowMissing: true });
   if (!existsSync(wf))
     logger.info(
       {},
-      'no WORKFLOW.md found — running with defaults; create a project in the dashboard, or run `symphony init`',
+      `no WORKFLOW.md at ${wf} — running with defaults; create a project in the dashboard, or run \`symphony init\``,
     );
-  const { config, promptBody } = await store.load();
-  const logsRootFlag = args.flags.get('logs-root');
-  if (typeof logsRootFlag === 'string') config.logs_root = path.resolve(logsRootFlag);
+  const { config } = await store.load();
   store.start();
   logger.info(
-    { tracker: config.tracker.kind, backend: config.agent.backend },
-    `loaded workflow ${workflowPath(args)}`,
+    { tracker: config.tracker.kind, projects: config.projects.length },
+    `loaded workflow ${wf}`,
   );
 
   // Single-writer guard: refuse to start a second orchestrator against the same file store, which
@@ -176,60 +282,21 @@ async function runOrchestrator(args: Args): Promise<void> {
     }
   }
 
-  const tracker = buildTracker(config);
-  const backend = buildBackend(config);
-  const workspaceManager = buildWorkspaceManager(config);
-  // No active project → skip workspace init (it requires workspace.repo). Opening/creating a project
-  // from the dashboard rebuilds + inits the workspace via switchProject.
-  if (hasActiveProject(config)) await workspaceManager.init();
-  const mcpConfig = buildMcpConfig(config);
-
-  const orchestrator = new Orchestrator({
-    tracker,
-    backend,
-    workspaceManager,
-    config,
-    logger,
-    promptBuilder: new PromptBuilder(promptBody, {
-      review: config.tracker.review_state,
-      inProgress: config.tracker.in_progress_state,
-    }),
-    reload: () => store.snapshot(),
-    // Factories let the dashboard live-switch the active project (rebuild tracker/mcp/workspace).
-    trackerFactory: buildTracker,
-    mcpConfigFactory: buildMcpConfig,
-    workspaceManagerFactory: buildWorkspaceManager,
-    ...(mcpConfig !== undefined ? { mcpConfig } : {}),
-  });
-
-  // Single-writer bridge: CLI agents (separate processes) drive the file tracker through here so
-  // the orchestrator process is the only file writer. The SDK backend uses in-process tools instead.
-  let bridge: TrackerBridge | undefined;
-  if (config.tracker.kind === 'file') {
-    const allowed = (): string[] => {
-      const c = orchestrator.currentConfig().tracker;
-      return [...new Set([...c.active_states, c.review_state])];
-    };
-    bridge = await startTrackerBridge({
-      socketPath: trackerSocketPath(config),
-      resolveTools: () => {
-        const tr = orchestrator.currentTracker();
-        if (!(tr instanceof FileTracker)) throw new Error('tracker bridge requires a file tracker');
-        return makeFileSemanticTools(tr, allowed());
-      },
-    });
-    logger.info({ socket: bridge.socketPath }, 'tracker bridge listening');
-  }
+  // One host, N projects. The host owns everything per-project (tracker, workspace, agent backend,
+  // bridge socket, dev server, log tree) through its default factories — this process only supplies
+  // the shared WORKFLOW.md and the logger.
+  const host = new ProjectHost({ globalStore: store, logger });
+  // Opens every `open: true` project (and runs the one-time legacy-project migration first).
+  await host.start();
+  await openProjectForCwd(host, store, logger);
 
   const portFlag = args.flags.get('port');
   const port = typeof portFlag === 'string' ? Number(portFlag) : (config.server?.port ?? undefined);
   if (typeof portFlag === 'string' && !(Number.isInteger(port) && port! >= 0 && port! <= 65535))
     logger.warn({ port: portFlag }, 'ignoring invalid --port (expected an integer 0–65535)');
-  // Per-project dev-server (Start/Stop button). Owned here so it can be killed on shutdown.
-  const devServer = new DevServerManager();
   let dashboard: Awaited<ReturnType<typeof startDashboard>> | undefined;
   if (port !== undefined && Number.isInteger(port) && port >= 0 && port <= 65535) {
-    dashboard = await startDashboard(buildDashboardSource(orchestrator, store, { devServer }), {
+    dashboard = await startDashboard(buildDashboardHost(host, store), {
       port,
       host: config.server?.host ?? '127.0.0.1',
       onNonLoopback: (h) =>
@@ -247,49 +314,75 @@ async function runOrchestrator(args: Args): Promise<void> {
 
   let stopping = false;
   const shutdown = async (): Promise<void> => {
-    if (stopping) return;
     stopping = true;
     logger.info({}, 'shutting down');
-    store.stop();
-    await devServer.stop(); // kill the dev-server process group (no-op if not running)
     if (dashboard) await dashboard.close();
-    if (bridge) await bridge.close();
-    await orchestrator.stop();
+    // Graceful: stop taking new work and let in-flight runs settle (per project), then release the
+    // per-project resources. `stop` deliberately leaves the registry's `open` flags alone so the
+    // next boot restores exactly what was running.
+    await host.stop({ mode: 'graceful', timeoutMs: 30_000 });
+    store.stop();
     if (lock) await lock.release();
     process.exit(0);
   };
-  process.on('SIGINT', () => void shutdown());
-  process.on('SIGTERM', () => void shutdown());
+  // Second Ctrl-C escalates: abort the in-flight runs (each gets a warm-resume checkpoint) and go.
+  const onSignal = (): void => {
+    if (!stopping) {
+      void shutdown();
+      return;
+    }
+    logger.warn({}, 'second signal — aborting in-flight runs');
+    void host.stop({ mode: 'abort' });
+    process.exit(130);
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
 
-  orchestrator.start();
-  logger.info({}, 'orchestrator started (Ctrl-C to stop)');
+  logger.info(
+    { open_projects: host.openProjects().length },
+    'project host started (Ctrl-C to stop)',
+  );
   await new Promise(() => {}); // run forever
 }
 
 const HELP = `symphony ${VERSION} — agent-agnostic coding-agent orchestrator
 
 Usage:
+  symphony [--port <n>] [--json-logs]                 Run the orchestrator (all projects)
   symphony init [path] [--force]                      Write a starter WORKFLOW.md
-  symphony [WORKFLOW.md] [--port <n>] [--json-logs]   Run the orchestrator
-  symphony ticket create "<title>" [--desc <t>] [--state <s>] [--priority <n>]
+  symphony ticket create "<title>" [--project <id>] [--desc <t>] [--state <s>] [--priority <n>]
   symphony update [--check] [--pm <mgr>] [--registry <url>]   Self-update to the latest npm release
   symphony --version
 
 Options:
   --port <n>      Start the observability dashboard + JSON API on this port
   --open          Open the dashboard in your browser on startup (requires --port)
-  --logs-root <d> Dir for raw tmux session logs (default: <tmpdir>/symphony_logs)
   --json-logs     Emit structured JSON logs instead of pretty logs
-  --workflow <p>  Path to WORKFLOW.md (default: ./WORKFLOW.md)
+  --workflow <p>  Load THIS config file instead of the global one
+  --project <id>  ticket create: which registered project the ticket belongs to
   --check         update: only report whether a newer version exists (no install)
   --pm <mgr>      update: package manager to install with (npm|pnpm|bun|yarn; default: auto-detect)
   --registry <u>  update: npm registry to check (default: https://registry.npmjs.org)
   --version, -v   Print version
   --help, -h      Show this help
 
-Quick start: \`symphony init\` then \`symphony --port 4500\`. With no WORKFLOW.md, the
-orchestrator runs with defaults and the dashboard prompts you to create a project.
-Agent auth uses your local \`claude\` login.
+Config
+  A bare \`symphony\` (from any directory) is GLOBAL multi-project mode: it reads
+  ~/.symphony/WORKFLOW.md — the registry of every project plus your global defaults — and
+  hosts all of them in one process. Each project may keep its own <repo>/WORKFLOW.md with
+  per-project overrides + its prompt body; that layer is merged over the global one.
+  \`--workflow <p>\` overrides everything and loads exactly that file.
+
+  Migration: if the directory you run from still holds an old-style ./WORKFLOW.md (one with
+  \`projects:\` / \`tracker.project_id\`), its projects are hoisted into ~/.symphony/WORKFLOW.md
+  once, automatically. That file is never modified — it stays as the project's overrides layer.
+
+  Raw tmux session logs go to \`<tmpdir>/symphony_logs\` by default, namespaced per project; set
+  \`logs_root:\` in WORKFLOW.md (globally or per project) to relocate them — there is no CLI flag.
+
+Quick start: \`symphony --port 4500\`, then "+ New project" in the dashboard. Starting inside a
+registered project's repo opens that project automatically. Agent auth uses your local
+\`claude\` login.
 `;
 
 async function main(argv: string[]): Promise<void> {

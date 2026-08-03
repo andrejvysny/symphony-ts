@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { api, type BoardData, type BoardIssueDTO, type OrderDTO, type RuntimeInfo } from './api.js';
+import { useProjectApi } from './api-context.js';
+import type { BoardData, BoardIssueDTO, OrderDTO, RuntimeInfo } from './api.js';
 import { renderMd } from './markdown.js';
 import { QuestionCard } from './plan.js';
 
-/** Live agent log for an ordering run (SSE keyed by runId). */
+/** Live agent log for an ordering run (SSE keyed by runId, scoped to the selected project). */
 function useOrderLog(runId: string | null, active: boolean): string[] {
+  const api = useProjectApi();
   const [lines, setLines] = useState<string[]>([]);
   useEffect(() => {
     if (!runId || !active) return;
@@ -23,7 +25,7 @@ function useOrderLog(runId: string | null, active: boolean): string[] {
       }
     };
     return () => es.close();
-  }, [runId, active]);
+  }, [runId, active, api, api.projectId]);
   return lines;
 }
 
@@ -47,6 +49,7 @@ export function SequenceView(props: {
   meta: RuntimeInfo | null;
   onChanged: () => void;
 }) {
+  const api = useProjectApi();
   const backlogName = props.meta?.backlog_state ?? 'Backlog';
   const entryLane = props.meta?.active_states?.[0] ?? 'Todo';
   const backlog = useMemo<BoardIssueDTO[]>(
@@ -86,7 +89,7 @@ export function SequenceView(props: {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [api, api.projectId]);
 
   // Poll the active run while it is analyzing / awaiting input (the live phases).
   useEffect(() => {
@@ -115,7 +118,7 @@ export function SequenceView(props: {
       stop = true;
       clearInterval(id);
     };
-  }, [runId, order?.status]);
+  }, [runId, order?.status, api, api.projectId]);
 
   // Seed the local drag order from the proposal whenever a fresh proposal arrives.
   const proposalKey = order?.proposal ? `${order.runId}:${order.revision}` : '';
@@ -146,7 +149,7 @@ export function SequenceView(props: {
         setBusy(false);
       }
     },
-    [runId, props.onChanged],
+    [runId, props.onChanged, api, api.projectId],
   );
 
   const reset = () => {

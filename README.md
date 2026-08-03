@@ -29,8 +29,9 @@ symphony ticket create "Add dark mode" --state Todo
 No `WORKFLOW.md` is required to start: `symphony --port 4500` runs with defaults and the dashboard
 prompts you to **create a project** (it writes the config back for you). `symphony init` just
 scaffolds a file to customize — see the annotated [`WORKFLOW.md.example`](./WORKFLOW.md.example).
-Activating a project from an externally hand-edited `WORKFLOW.md` requires a restart (or use the
-dashboard's project switcher, which re-points live).
+Every registered project can run concurrently — a project you add by hand-editing `~/.symphony/WORKFLOW.md`
+needs a restart (or the dashboard's **+ New project** / **Open**) to actually start; hot-reload only
+applies config changes to ALREADY-open projects.
 
 To hack on Symphony itself instead, build from source — see [Develop](#develop) below.
 
@@ -41,7 +42,8 @@ packages/
   shared/         # cross-package types (NormalizedIssue, Result, errors)
   tracker/        # Tracker interface + local file-store adapter (FileTracker) + in-memory mock
   agent-backends/ # CodingAgentBackend interface + Claude SDK / CLI stream-json backends
-  core/           # orchestrator, config, workflow, prompt, workspace, tracker bridge, observability
+  core/           # orchestrator, host (multi-project supervisor), config, workflow, prompt, workspace,
+                  # tracker bridge, observability
 apps/
   cli/            # `symphony` binary (run orchestrator + `ticket create`)
   dashboard/      # fastify JSON API + Preact/Vite kanban dashboard
@@ -64,9 +66,9 @@ pnpm format        # prettier --write
 
 No services to start — the task store is just local files (default `~/.symphony`).
 
-1. Copy `WORKFLOW.md.example` to `WORKFLOW.md` and set `workspace.repo` (a local git repo with at
-   least one commit, or a git URL). The defaults give you a `file` tracker at `~/.symphony` with the
-   project key `default` and the Symphony workflow states.
+1. Copy `WORKFLOW.md.example` to `WORKFLOW.md` and add ONE entry under `projects:` (name, `project_id`,
+   `repo` — a local git repo with at least one commit, or a git URL — `identifier`, `open: true`). The
+   defaults give you a `file` tracker at `~/.symphony` and the Symphony workflow states.
 2. Build and run:
 
 ```bash
@@ -106,12 +108,14 @@ via purpose-built tracker tools — `tracker_get_task`, `tracker_update_status`,
 moving it to **Human Review** with an evidence comment when done; the orchestrator only reads ticket
 state.
 
-The dashboard header has a **project switcher** (switch between registered projects, or "+ New
-project" to create one + register its repo). Each project is a git repo plus its own task store under
-`~/.symphony/projects/<key>/`. Switching live re-points the orchestrator — running agents stop, the
-tracker + repo swap, and polling resumes — with no restart. A **Settings** panel edits runtime
-preferences (backend, concurrency, timeouts, poll interval, branch prefix), persisted to `WORKFLOW.md`
-and applied live. Registered projects live in `WORKFLOW.md` `projects:`.
+The dashboard header has a **project switcher**: every registered project can be **open** (its own
+live orchestrator/tracker/workspace, sharing one global concurrency budget) or **closed**, and there is
+no single "active" project — the switcher just changes which one you're _looking at_ (cached, no server
+round-trip); Open/Close are the explicit actions that actually start or stop a project's runtime. Each
+project is a git repo plus its own task store under `~/.symphony/projects/<key>/`. A **Settings** panel
+edits GLOBAL runtime defaults (backend, concurrency, timeouts, poll interval, branch prefix), persisted
+to `WORKFLOW.md` and applied live to every open project. Registered projects live in `WORKFLOW.md`
+`projects:`.
 
 > The dashboard has **no authentication** — keep `server.host` on loopback (`127.0.0.1`). Binding to
 > a public host logs a warning and exposes the API to the network.
@@ -122,7 +126,7 @@ Everything is plain JSON under `tracker.data_root` (default `~/.symphony`):
 
 ```
 ~/.symphony/
-  tracker.sock                       # internal bridge socket (CLI-backend agents → orchestrator)
+  sockets/<projectKey>.sock          # internal bridge socket, ONE per open project (CLI-backend agents → host)
   projects/<projectKey>/
     meta.json                        # { identifier, next_seq }  ← issue ids: <IDENTIFIER>-<n>
     states.json                      # board lanes (seeded from your active/terminal/review states)
@@ -133,7 +137,7 @@ Everything is plain JSON under `tracker.data_root` (default `~/.symphony`):
     uploads/<uuid>/<file>            # ticket attachments (saved as local files)
 ```
 
-Inspect a ticket with `cat ~/.symphony/projects/default/issues/SYM-1.json`; reset a project by
+Inspect a ticket with `cat ~/.symphony/projects/<projectKey>/issues/SYM-1.json`; reset a project by
 deleting its directory. Worktrees and the shared clone live under `workspace.root` (separate from the
 task store), and are preserved after success and cleaned only when an issue goes terminal.
 
@@ -149,9 +153,9 @@ The agent runs with two Claude-optimized layers:
 
 The agent never writes raw REST: it uses the semantic tools `tracker_get_task`, `tracker_update_status`
 (it may only set active + `review_state`, never terminal), and `tracker_add_comment`. For CLI backends
-those calls are proxied to the orchestrator over an internal Unix-socket bridge, so the orchestrator
-process stays the single writer of the file store. Tune reasoning with `agent.effort` (`low…max`) /
-`agent.thinking` (`adaptive`/`disabled`).
+those calls are proxied over an internal Unix-socket bridge — one per open project — so the process
+stays the single writer of each project's file store even with several projects open at once. Tune
+reasoning with `agent.effort` (`low…max`) / `agent.thinking` (`adaptive`/`disabled`).
 
 **One delegation per task.** Symphony delegates a task to Claude Code in a single run and lets the
 agent's own loop do everything — plan (with its TodoWrite list), implement, verify, commit, and park
@@ -169,16 +173,19 @@ exists for the non-Claude agents (codex/opencode).
 ### tmux supervision (CLI backends)
 
 Set `agent.tmux: true` to run each turn of a **CLI backend** (`claude-cli`/`codex-cli`/`opencode-cli`)
-inside a detached tmux session. You can then `tmux attach -t symphony-<issue-id>` to watch the agent
-live, and the raw stdout stream is `tee`'d to `<logs_root>/<issue-id>/<turn>/run.jsonl` for
-post-mortem. Terminating a session (dashboard or `POST /api/v1/sessions/:id/terminate`) runs
-`tmux kill-session`. Logs default to `<tmpdir>/symphony_logs`; override with `--logs-root <dir>` or
-`logs_root` in `WORKFLOW.md`. tmux has **no effect** on the in-process `claude-sdk` backend.
+inside a detached tmux session, named `symphony-<projectKey>-<issue-id>` so concurrently open projects
+never collide. You can then `tmux attach -t symphony-<projectKey>-<issue-id>` to watch the agent live,
+and the raw stdout stream is `tee`'d to `<logs_root>/<issue-id>/<turn>/run.jsonl` for post-mortem
+(`logs_root` here is that project's OWN log root, itself namespaced as `<global logs_root>/<projectKey>`
+unless pinned). Terminating a session (dashboard or the project-scoped
+`POST /api/v1/projects/:id/sessions/:issueId/terminate`) runs `tmux kill-session`. Logs default to
+`<tmpdir>/symphony_logs`; there is no CLI flag — set `logs_root:` in `WORKFLOW.md` (globally, or per
+project) to relocate them. tmux has **no effect** on the in-process `claude-sdk` backend.
 
 ```bash
-node apps/cli/dist/main.js ./WORKFLOW.md --port 4500 --logs-root ~/symphony-logs
-tmux ls                            # symphony-SYM-12
-tmux attach -t symphony-SYM-12     # watch it work
+symphony --port 4500
+tmux ls                                    # symphony-playground-SYM-12
+tmux attach -t symphony-playground-SYM-12  # watch it work
 ```
 
 ### Failure recovery & reliability

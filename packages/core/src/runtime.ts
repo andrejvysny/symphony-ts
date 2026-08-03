@@ -47,6 +47,11 @@ function dataRootKey(config: SymphonyConfig): string {
  * deterministic `os.tmpdir()` socket keyed by the data root (the bridge listener and the spawned
  * agents' `SYMPHONY_TRACKER_SOCK` env both call this, so they always agree). Windows uses the
  * named-pipe namespace, which has no such limit.
+ *
+ * This is the legacy/single-project default — one socket per `data_root`. A multi-project host
+ * wants one socket per PROJECT (so agents from different projects can't cross-talk); use
+ * `projectTrackerSocketPath` (`./host/project-paths.js`) for that and thread it through
+ * `buildMcpConfig`'s `trackerSocketPath` option.
  */
 export function trackerSocketPath(config: SymphonyConfig): string {
   if (process.platform === 'win32') return `\\\\.\\pipe\\symphony-tracker-${dataRootKey(config)}`;
@@ -139,8 +144,15 @@ function resolveStdioTrackerServerPath(): string {
  * gets an SDK MCP server with in-process executors over a FileTracker; CLI backends get a stdio
  * bridge-client launch spec (loaded via `--mcp-config`) that proxies to the orchestrator's
  * Unix-socket bridge — keeping the orchestrator the single writer of the file store.
+ *
+ * `opts.trackerSocketPath` overrides the socket address baked into the CLI branch's
+ * `SYMPHONY_TRACKER_SOCK` env (e.g. a per-project socket from `projectTrackerSocketPath`); omitted,
+ * it falls back to the legacy per-data_root `trackerSocketPath(config)`.
  */
-export function buildMcpConfig(config: SymphonyConfig): McpConfig | undefined {
+export function buildMcpConfig(
+  config: SymphonyConfig,
+  opts?: { trackerSocketPath?: string },
+): McpConfig | undefined {
   const t = config.tracker;
   if (t.kind !== 'file' || !t.project_id) return undefined;
 
@@ -162,7 +174,7 @@ export function buildMcpConfig(config: SymphonyConfig): McpConfig | undefined {
         command: process.execPath,
         args: [stdioPath],
         env: {
-          SYMPHONY_TRACKER_SOCK: trackerSocketPath(config),
+          SYMPHONY_TRACKER_SOCK: opts?.trackerSocketPath ?? trackerSocketPath(config),
           SYMPHONY_AGENT_STATES: JSON.stringify(allowedStates),
         },
       },

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useProjectApi } from './api-context.js';
 import {
-  api,
   type AgentEffort,
   type IssueComplexity,
   type BoardIssueDTO,
@@ -114,6 +114,7 @@ export function CreateTicketModal(props: {
   onClose: () => void;
   onCreated: () => void;
 }) {
+  const api = useProjectApi();
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [stateId, setStateId] = useState(props.preselectedStateId ?? props.states[0]?.id ?? '');
@@ -357,6 +358,7 @@ export function TicketModal(props: {
   /** Open the read-only Plan panel for this ticket (shown only for Backlog tickets). */
   onOpenPlan?: (issue: BoardIssueDTO) => void;
 }) {
+  const api = useProjectApi();
   const i = props.issue;
   const [detail, setDetail] = useState<IssueDetailDTO | null>(null);
   const [tab, setTab] = useState<'comments' | 'history'>('comments');
@@ -423,7 +425,7 @@ export function TicketModal(props: {
     } catch (e) {
       setErr((e as Error).message);
     }
-  }, [i.id]);
+  }, [i.id, api, api.projectId]);
   useEffect(() => {
     void load();
   }, [load]);
@@ -432,7 +434,7 @@ export function TicketModal(props: {
       .labels()
       .then(setLabelOpts)
       .catch(() => undefined);
-  }, []);
+  }, [api, api.projectId]);
 
   const currentState = detail?.state ?? i.state;
   const curState = props.states.find((s) => s.name === currentState);

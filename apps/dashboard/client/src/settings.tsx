@@ -1,18 +1,22 @@
 import { useEffect, useState } from 'preact/hooks';
-import { api, type SettingsDTO } from './api.js';
+import { hostApi, type SettingsDTO } from './api.js';
 
 const BACKENDS = ['claude-sdk', 'claude-cli', 'codex-cli', 'opencode-cli'];
 const PERMISSION_MODES = ['default', 'acceptEdits', 'bypassPermissions', 'plan'];
 
-/** Settings screen (modal overlay): edit runtime preferences, persisted to WORKFLOW.md. */
-export function SettingsModal(props: { onClose: () => void; onSaved: () => void }) {
+/**
+ * Settings screen (modal overlay): edit HOST-WIDE runtime preferences, persisted to the global
+ * WORKFLOW.md. A save resizes the shared pools and recomposes every open project's config, which the
+ * server announces with a `settings_changed` event — the app refetches off that, not from here.
+ */
+export function SettingsModal(props: { onClose: () => void }) {
   const [form, setForm] = useState<SettingsDTO | null>(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    api
+    hostApi
       .settings()
       .then(setForm)
       .catch((e) => setErr((e as Error).message));
@@ -36,7 +40,7 @@ export function SettingsModal(props: { onClose: () => void; onSaved: () => void 
     setBusy(true);
     setErr(null);
     try {
-      await api.updateSettings({
+      await hostApi.updateSettings({
         agent: {
           backend: form.agent.backend,
           model: form.agent.model?.trim() ? form.agent.model.trim() : null,
@@ -61,7 +65,6 @@ export function SettingsModal(props: { onClose: () => void; onSaved: () => void 
         plan: { qa_mode: form.plan.qa_mode },
       });
       setSaved(true);
-      props.onSaved();
     } catch (e) {
       setErr((e as Error).message);
     } finally {

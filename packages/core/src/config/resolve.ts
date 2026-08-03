@@ -105,12 +105,14 @@ export function resolveConfig(parsed: ParsedConfig, workflowDir: string): Sympho
   else if (agent.config_dir !== undefined) delete agent.config_dir;
   if (agent.env !== undefined) agent.env = resolveEnvMap(agent.env);
 
-  // Per-project account overrides: same expansion for each registered project's config_dir/env.
+  // Per-project overrides: same expansion for each registered project's path-valued fields + env.
   const projects = parsed.projects.map((p) => {
     const next = { ...p };
-    const cd = resolveVar(next.config_dir);
-    if (cd !== undefined) next.config_dir = expandPath(cd, workflowDir);
-    else if (next.config_dir !== undefined) delete next.config_dir;
+    for (const key of ['config_dir', 'workspace_root', 'logs_root', 'workflow'] as const) {
+      const v = resolveVar(next[key]);
+      if (v !== undefined) next[key] = expandPath(v, workflowDir);
+      else if (next[key] !== undefined) delete next[key];
+    }
     if (next.env !== undefined) next.env = resolveEnvMap(next.env);
     return next;
   });

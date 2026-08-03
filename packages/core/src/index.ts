@@ -27,6 +27,7 @@ export {
   parseConfig,
   resolveConfig,
   normalizeRawConfig,
+  isRemoteRepo,
   type SymphonyConfig,
 } from './config/resolve.js';
 export { resolveAgentEnv } from './config/agent-env.js';
@@ -36,7 +37,12 @@ export { WORKFLOW_TEMPLATE } from './config/workflow-template.js';
 
 // workflow
 export { loadWorkflowFile, parseWorkflowFile, type LoadedWorkflow } from './workflow/loader.js';
-export { WorkflowStore, type WorkflowSnapshot } from './workflow/store.js';
+export {
+  WorkflowStore,
+  type WorkflowSnapshot,
+  type RawFrontMatter,
+  type ConfigMutator,
+} from './workflow/store.js';
 
 // dev-server
 export {
@@ -73,6 +79,54 @@ export {
   type SharedRepo,
 } from './workspace/git-worktree.js';
 
+// host (the supervisor layer: N open projects in one process + the shared concurrency budget)
+export {
+  SlotPool,
+  createSlotBudget,
+  projectPaths,
+  projectTrackerSocketPath,
+  sanitizeProjectKey,
+  absolutizeRawPaths,
+  composeProjectConfig,
+  mergeRaw,
+  PROJECT_LAYER_DENYLIST,
+  canonicalRepoPath,
+  ProjectComposer,
+  projectWorkflowPath,
+  defaultProjectFactories,
+  projectSocketPath,
+  setProjectOpen,
+  summarizeProjects,
+  sweepStaleSockets,
+  ProjectRuntime,
+  ProjectHost,
+  ProjectHostError,
+  type SlotBudget,
+  type SlotKind,
+  type SlotLease,
+  type SlotMember,
+  type SlotPoolStats,
+  type ProjectPaths,
+  type ComposedProjectConfig,
+  type ComposeInput,
+  type ProjectRuntimeDeps,
+  type ProjectStatus,
+  type LifecycleEvent,
+  type DefaultFactoryDeps,
+  type ProjectBridge,
+  type ProjectFactories,
+  type ProjectHostDeps,
+  type ProjectScope,
+  type ProjectSummary,
+  type SummarySources,
+} from './host/index.js';
+export { migrateOpenState, type OpenStateMigration } from './config/migrate-open-state.js';
+export {
+  migrateLegacyWorkflow,
+  type LegacyWorkflowMigration,
+  type MigrateLegacyWorkflowOptions,
+} from './config/migrate-legacy-workflow.js';
+
 // orchestrator
 export {
   Orchestrator,
@@ -97,6 +151,7 @@ export {
   type TokenState,
   type TokenDelta,
 } from './orchestrator/token-accounting.js';
+export type { Totals } from './orchestrator/state.js';
 
 // observability
 export { type Logger, type LogFields, noopLogger } from './observability/logger.js';
@@ -117,10 +172,40 @@ export {
 export { startTrackerBridge, type TrackerBridge } from './tracker-bridge.js';
 export { acquireInstanceLock, type InstanceLock } from './lock.js';
 
-// dashboard source
+// dashboard contract (multi-project: one DashboardHost + one ProjectSource per open project)
 export {
-  buildDashboardSource,
-  type DashboardSource,
+  buildProjectSource,
+  buildDashboardHost,
+  devServerConfigured,
+  devServerContext,
+  UsageLimitsCache,
+  defaultUsageLimitsFetcher,
+  USAGE_LIMITS_TTL_MS,
+  DEFAULT_ACCOUNT_KEY,
+  projectRow,
+  settingsDTO,
+  settingsMutator,
+  toBoardIssue,
+  issueUsage,
+  worktreePathFor,
+  devServerDTO,
+  uploadPath,
+  mintProjectKey,
+  type ProjectSource,
+  type DashboardHost,
+  type DashboardHostOptions,
+  type ProjectOpsDeps,
+  type ProjectCapabilities,
+  type HostCapabilities,
+  type ProjectActivity,
+  type ActivityDTO,
+  type DashboardEvent,
+  type MultiProjectDTO,
+  type ProjectsListDTO,
+  type ProjectDevServerDTO,
+  type UsageLimitsFetcher,
+  type UsageLimitsCacheOptions,
+  // wire DTOs (single definition lives in dashboard/types.ts)
   type BoardData,
   type BoardStateDTO,
   type BoardIssueDTO,
@@ -131,11 +216,9 @@ export {
   type CreateTicketInput,
   type CreateTicketFile,
   type IssueEditInput,
-  type ProjectDTO,
-  type ProjectsDTO,
   type CreateProjectInput,
   type UpdateProjectInput,
   type SettingsDTO,
   type SettingsPatch,
   type SettingsAgentPatch,
-} from './dashboard-source.js';
+} from './dashboard/index.js';

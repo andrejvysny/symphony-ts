@@ -1,11 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import {
-  api,
-  type BoardIssueDTO,
-  type RuntimeInfo,
-  type SessionInfo,
-  type TodoItem,
-} from './api.js';
+import { useProjectApi } from './api-context.js';
+import type { BoardIssueDTO, RuntimeInfo, SessionInfo, TodoItem } from './api.js';
 import { clock, dur, fmtCost, fmtTokens, LiveDot, secondsSince, useDrawerWidth } from './util.js';
 
 interface LogLine {
@@ -43,8 +38,13 @@ function parseTodos(input: unknown): TodoItem[] | null {
   return out.length > 0 ? out : null;
 }
 
-/** Subscribe to a session's live event stream (SSE): capped line buffer + the agent's latest plan. */
+/**
+ * Subscribe to a session's live event stream (SSE): capped line buffer + the agent's latest plan.
+ * `api.projectId` is in the deps so switching projects tears the stream down and reopens it against
+ * the newly selected project.
+ */
 function useLiveLog(issueId: string): { lines: LogLine[]; todos: TodoItem[] | null } {
+  const api = useProjectApi();
   const [lines, setLines] = useState<LogLine[]>([]);
   const [todos, setTodos] = useState<TodoItem[] | null>(null);
   useEffect(() => {
@@ -93,7 +93,7 @@ function useLiveLog(issueId: string): { lines: LogLine[]; todos: TodoItem[] | nu
         return [...l.slice(-299), { cls: 'sys', text: '[stream closed]', at: '' }];
       });
     return () => es.close();
-  }, [issueId]);
+  }, [issueId, api, api.projectId]);
   return { lines, todos };
 }
 
@@ -168,6 +168,7 @@ export function AgentDrawer(props: {
   onClose: () => void;
   onAfterAction: () => void;
 }) {
+  const api = useProjectApi();
   const s = props.session;
   const { lines, todos: liveTodos } = useLiveLog(props.issueId);
   // Prefer the live SSE-parsed plan; fall back to the server-computed snapshot until the first frame.

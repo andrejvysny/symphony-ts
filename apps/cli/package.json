@@ -38,6 +38,7 @@
   "scripts": {
     "build": "tsup",
     "test": "vitest run --passWithNoTests",
+    "typecheck": "tsc --noEmit",
     "clean": "rm -rf dist"
   },
   "dependencies": {

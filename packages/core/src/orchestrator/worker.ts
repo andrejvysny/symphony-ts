@@ -18,6 +18,7 @@ import { PromptBuilder } from '../prompt/builder.js';
 import { buildAgentSystemPrompt } from '../prompt/system-prompt.js';
 import { assertCwdIsWorkspace } from '../workspace/path-safety.js';
 import type { IWorkspaceManager } from '../workspace/manager.js';
+import { tmuxSessionName } from './tmux-name.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -195,7 +196,7 @@ export async function runWorker(deps: WorkerDeps, ctx: WorkerContext): Promise<W
       // claude-sdk backend has no subprocess to attach/log/kill.
       if (config.agent.tmux && config.agent.backend !== 'claude-sdk') {
         runOpts.tmux = {
-          sessionName: `symphony-${issue.identifier}`,
+          sessionName: tmuxSessionName(config, issue.identifier),
           logDir: path.join(config.logs_root, issue.identifier, String(turn)),
         };
       }

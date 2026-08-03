@@ -1,16 +1,35 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { api, type ProjectDTO } from './api.js';
+import { hostApi, type ActivityDTO, type ProjectDTO } from './api.js';
+import { sortProjects } from './project-panels.js';
+import { LiveDot } from './util.js';
 
-/** Header dropdown: shows the active project and lets the operator switch / create projects. */
+/** Live counters for one row, preferring the pushed activity snapshot over the list DTO. */
+function countsFor(p: ProjectDTO, activity: ActivityDTO | null) {
+  const live = activity?.projects.find((a) => a.project_id === p.project_id);
+  return {
+    running: live?.running ?? p.counts?.running ?? 0,
+    blocked: live?.blocked ?? p.counts?.blocked ?? 0,
+    devRunning: live?.dev_server_running ?? p.dev_server_running,
+  };
+}
+
+/**
+ * Header dropdown. Selecting a row is a pure VIEW switch — every open project keeps running — so the
+ * row itself is always clickable; the trailing controls are what actually start/stop a runtime.
+ */
 export function ProjectSwitcher(props: {
   projects: ProjectDTO[];
-  activeProjectId: string | null;
-  switching: boolean;
-  onSwitch: (projectId: string) => void;
+  activity: ActivityDTO | null;
+  selectedId: string | null;
+  busyId: string | null;
+  onSelect: (projectId: string) => void;
+  onOpen: (projectId: string) => void;
+  onClose: (projectId: string) => void;
   onNew: () => void;
   onManage: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [confirmStop, setConfirmStop] = useState<string | null>(null);
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -22,60 +41,129 @@ export function ProjectSwitcher(props: {
     return () => document.removeEventListener('mousedown', onDoc);
   }, [open]);
 
-  const active = props.projects.find((p) => p.project_id === props.activeProjectId);
-  const label = props.switching ? 'switching…' : (active?.name ?? 'No project');
+  const selected = props.projects.find((p) => p.project_id === props.selectedId);
+  const rows = sortProjects(props.projects, props.activity);
+
+  const stop = (p: ProjectDTO, running: number) => {
+    if (running > 0 && confirmStop !== p.project_id) {
+      setConfirmStop(p.project_id);
+      return;
+    }
+    setConfirmStop(null);
+    props.onClose(p.project_id);
+  };
 
   return (
     <div class="proj" ref={ref}>
       <button
         class="proj-btn"
         data-test="project-switcher"
-        disabled={props.switching}
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          setConfirmStop(null);
+          setOpen((o) => !o);
+        }}
       >
         <span class="proj-ico">▦</span>
-        <span class="proj-name">{label}</span>
+        <span class="proj-name">{selected?.name ?? 'Pick a project'}</span>
         <span class="proj-caret">▾</span>
       </button>
       {open && (
-        <div class="menu" data-test="project-menu">
+        <div class="menu proj-menu" data-test="project-menu">
           <div class="menu-head">Projects</div>
-          {props.projects.length === 0 && <div class="menu-empty">no projects found</div>}
-          {props.projects.map((p) => {
-            const switchable = p.registered && !p.active;
+          {rows.length === 0 && <div class="menu-empty">no projects found</div>}
+          {rows.map((p) => {
+            const { running, blocked, devRunning } = countsFor(p, props.activity);
+            const busy = props.busyId === p.project_id;
+            const isSelected = p.project_id === props.selectedId;
             return (
               <div class="menu-row" key={p.project_id}>
                 <button
-                  class={`menu-item${p.active ? ' on' : ''}`}
+                  class={`menu-item${isSelected ? ' on' : ''}`}
                   data-test="project-item"
-                  disabled={!switchable}
-                  title={p.registered ? (p.repo ?? '') : 'not registered — create it to switch'}
+                  title={p.registered ? (p.repo ?? '') : 'on disk, not registered'}
                   onClick={() => {
-                    if (!switchable) return;
                     setOpen(false);
-                    props.onSwitch(p.project_id);
+                    props.onSelect(p.project_id);
                   }}
                 >
-                  <span class="mi-check">{p.active ? '✓' : ''}</span>
+                  <span class="mi-check">{isSelected ? '✓' : ''}</span>
                   <span class="mi-body">
                     <span class="mi-name">
                       {p.name}
                       {p.identifier ? <span class="mi-id"> {p.identifier}</span> : null}
                     </span>
-                    <span class="mi-sub">{p.registered ? (p.repo ?? '—') : 'not registered'}</span>
+                    <span class="mi-dots" data-test="project-dots">
+                      {p.open ? (
+                        <>
+                          {running > 0 && <LiveDot />}
+                          <span class={running > 0 ? 'ab-c run' : 'ab-c dim'}>
+                            ●{running} running
+                          </span>
+                          {blocked > 0 && <span class="ab-c warn">▲{blocked} blocked</span>}
+                          {devRunning && (
+                            <span class="ab-c dev" title="dev server running">
+                              ⧉ dev
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span class="ab-c dim">○ closed</span>
+                      )}
+                    </span>
                   </span>
                 </button>
-                {p.repo_path && (
-                  <a
-                    class="mi-open"
-                    data-test="project-open"
-                    title={`Open ${p.repo_path} in VS Code`}
-                    href={`vscode://file${p.repo_path}`}
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    ↗
-                  </a>
-                )}
+                <div class="mi-ctl">
+                  {p.registered && !p.open && (
+                    <button
+                      class="btn ghost sm"
+                      data-test="project-open"
+                      disabled={busy}
+                      title="Start this project's runtime — its agents begin polling"
+                      onClick={() => props.onOpen(p.project_id)}
+                    >
+                      {busy ? '…' : 'Open'}
+                    </button>
+                  )}
+                  {p.open &&
+                    (confirmStop === p.project_id ? (
+                      <span class="pm-confirm" data-test="project-stop-confirm">
+                        <span class="mi-warn">
+                          Stop {running} running agent{running === 1 ? '' : 's'} in «{p.name}»?
+                        </span>
+                        <button
+                          class="btn danger sm"
+                          disabled={busy}
+                          onClick={() => stop(p, running)}
+                        >
+                          Stop
+                        </button>
+                        <button class="btn ghost sm" onClick={() => setConfirmStop(null)}>
+                          Keep
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        class="btn ghost sm"
+                        data-test="project-stop"
+                        disabled={busy}
+                        title="Stop this project's agents and drop its runtime (graceful)"
+                        onClick={() => stop(p, running)}
+                      >
+                        {busy ? '…' : 'Stop'}
+                      </button>
+                    ))}
+                  {p.repo_path && (
+                    <a
+                      class="mi-open"
+                      data-test="project-editor"
+                      title={`Open ${p.repo_path} in VS Code`}
+                      href={`vscode://file${p.repo_path}`}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      ↗
+                    </a>
+                  )}
+                </div>
               </div>
             );
           })}
@@ -105,7 +193,7 @@ export function ProjectSwitcher(props: {
             <span class="mi-check">⚙</span>
             <span class="mi-body">
               <span class="mi-name">Manage projects</span>
-              <span class="mi-sub">rename · re-point · remove</span>
+              <span class="mi-sub">rename · re-point · open / close · remove</span>
             </span>
           </button>
         </div>
@@ -133,6 +221,7 @@ export function CreateProjectModal(props: {
   const [configDir, setConfigDir] = useState('');
   const [devStart, setDevStart] = useState('');
   const [devUrl, setDevUrl] = useState('');
+  const [openAfter, setOpenAfter] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -149,7 +238,7 @@ export function CreateProjectModal(props: {
     setBusy(true);
     setErr(null);
     try {
-      const created = await api.createProject({
+      const created = await hostApi.createProject({
         name: name.trim(),
         identifier: identifier.trim(),
         repo: repo.trim(),
@@ -162,6 +251,7 @@ export function CreateProjectModal(props: {
               },
             }
           : {}),
+        ...(openAfter ? { open: true } : {}),
       });
       props.onCreated(created);
     } catch (e) {
@@ -207,8 +297,8 @@ export function CreateProjectModal(props: {
             onInput={(e) => setRepo((e.target as HTMLInputElement).value)}
           />
           <span class="field-hint">
-            An existing folder is imported as-is; a missing one is created and git-initialized on
-            first switch.
+            An existing folder is imported as-is; a missing one is created and git-initialized when
+            the project first opens.
           </span>
         </label>
         <label class="field">
@@ -251,6 +341,15 @@ export function CreateProjectModal(props: {
             </span>
           </label>
         )}
+        <label class="field check">
+          <input
+            type="checkbox"
+            data-test="project-open-after"
+            checked={openAfter}
+            onChange={(e) => setOpenAfter((e.target as HTMLInputElement).checked)}
+          />
+          <span>Open after creating (start its agents right away)</span>
+        </label>
         <div class="modal-actions">
           <button class="btn ghost sm" onClick={props.onClose}>
             Cancel
@@ -263,362 +362,6 @@ export function CreateProjectModal(props: {
           >
             {busy ? 'Creating…' : 'Create project'}
           </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/** List + manage projects: switch, rename, re-point (move), and remove (unregister, keeps data). */
-export function ManageProjectsModal(props: {
-  projects: ProjectDTO[];
-  onClose: () => void;
-  onChanged: () => void;
-  onSwitch: (projectId: string) => void;
-  onAdd: () => void;
-  /** Detach the active project (no project active → dashboard shows the create/open prompt). */
-  onCloseProject: () => void;
-  /** When set, open straight into this project's dev-server editor (from the header CTA). */
-  initialDevEditId?: string;
-}) {
-  const hasActive = props.projects.some((p) => p.active);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [edit, setEdit] = useState<{
-    id: string;
-    field: 'name' | 'repo' | 'config_dir';
-    value: string;
-  } | null>(null);
-  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
-  const [devEdit, setDevEdit] = useState<{
-    id: string;
-    start: string;
-    stop: string;
-    url: string;
-  } | null>(null);
-
-  // Header CTA path: open directly into the target project's dev-server editor (once, on mount).
-  useEffect(() => {
-    const id = props.initialDevEditId;
-    if (!id) return;
-    const p = props.projects.find((x) => x.project_id === id);
-    if (p)
-      setDevEdit({
-        id: p.project_id,
-        start: p.dev_server?.start ?? '',
-        stop: p.dev_server?.stop ?? '',
-        url: p.dev_server?.url ?? '',
-      });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const run = async (id: string, fn: () => Promise<unknown>) => {
-    setBusy(id);
-    setErr(null);
-    try {
-      await fn();
-      props.onChanged();
-    } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const saveEdit = async () => {
-    if (!edit) return;
-    const value = edit.value.trim();
-    const { id, field } = edit;
-    setEdit(null);
-    // config_dir accepts an empty value (clears the per-project account → inherit global default).
-    if (!value && field !== 'config_dir') return;
-    const patch =
-      field === 'repo'
-        ? { repo: value }
-        : field === 'config_dir'
-          ? { config_dir: value }
-          : { name: value };
-    await run(id, () => api.updateProject(id, patch));
-  };
-
-  const saveDevEdit = async () => {
-    if (!devEdit) return;
-    const { id, start, stop, url } = devEdit;
-    setDevEdit(null);
-    // Empty `start` clears the dev-server config; otherwise persist the trimmed fields.
-    const dev = start.trim()
-      ? { start: start.trim(), stop: stop.trim() || undefined, url: url.trim() || undefined }
-      : null;
-    await run(id, () => api.updateProject(id, { dev_server: dev }));
-  };
-
-  return (
-    <div class="overlay" onClick={props.onClose}>
-      <div
-        class="modal pm-modal"
-        data-test="manage-projects-modal"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div class="modal-head">
-          <h3>Projects</h3>
-          <button class="iconbtn" data-test="pm-close" title="Close" onClick={props.onClose}>
-            ×
-          </button>
-        </div>
-        {err && (
-          <div class="err-banner" style="border-radius:7px;margin-bottom:8px">
-            {err}
-          </div>
-        )}
-        <div class="pm-list" data-test="pm-list">
-          {props.projects.length === 0 && <div class="menu-empty">no projects found</div>}
-          {props.projects.map((p) => {
-            const ed = edit && edit.id === p.project_id ? edit : null;
-            const rowBusy = busy === p.project_id;
-            return (
-              <div
-                class={`pm-row${p.active ? ' active' : ''}`}
-                key={p.project_id}
-                data-test="pm-row"
-              >
-                <div class="pm-main">
-                  <div class="pm-name">
-                    <span class="pm-title">{p.name}</span>
-                    {p.identifier && <span class="mi-id">{p.identifier}</span>}
-                    {p.active && <span class="pm-badge on">active</span>}
-                    {!p.registered && <span class="pm-badge muted">not registered</span>}
-                  </div>
-                  {ed ? (
-                    <div class="pm-edit">
-                      <input
-                        autofocus
-                        data-test="pm-edit-input"
-                        value={ed.value}
-                        placeholder={
-                          ed.field === 'repo'
-                            ? '~/code/my-project'
-                            : ed.field === 'config_dir'
-                              ? '~/.claude-personal (blank = default account)'
-                              : 'Project name'
-                        }
-                        onInput={(e) =>
-                          setEdit({ ...ed, value: (e.target as HTMLInputElement).value })
-                        }
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            void saveEdit();
-                          }
-                          if (e.key === 'Escape') setEdit(null);
-                        }}
-                      />
-                      <button
-                        class="btn primary sm"
-                        disabled={rowBusy}
-                        onClick={() => void saveEdit()}
-                      >
-                        Save
-                      </button>
-                      <button class="btn ghost sm" onClick={() => setEdit(null)}>
-                        Cancel
-                      </button>
-                      {ed.field === 'repo' && p.active && (
-                        <span class="pm-warn">re-points the live workspace — restarts agents</span>
-                      )}
-                    </div>
-                  ) : devEdit && devEdit.id === p.project_id ? (
-                    <div class="pm-edit pm-dev-edit" data-test="pm-dev-edit">
-                      <input
-                        autofocus
-                        data-test="pm-dev-start"
-                        value={devEdit.start}
-                        placeholder="Start command, e.g. npm run dev (blank = remove)"
-                        onInput={(e) =>
-                          setDevEdit({ ...devEdit, start: (e.target as HTMLInputElement).value })
-                        }
-                      />
-                      <input
-                        data-test="pm-dev-stop"
-                        value={devEdit.stop}
-                        placeholder="Stop command (optional; blank = kill process)"
-                        onInput={(e) =>
-                          setDevEdit({ ...devEdit, stop: (e.target as HTMLInputElement).value })
-                        }
-                      />
-                      <input
-                        data-test="pm-dev-url"
-                        value={devEdit.url}
-                        placeholder="URL (optional), e.g. http://localhost:5173"
-                        onInput={(e) =>
-                          setDevEdit({ ...devEdit, url: (e.target as HTMLInputElement).value })
-                        }
-                      />
-                      <div class="pm-dev-actions">
-                        <button
-                          class="btn primary sm"
-                          disabled={rowBusy}
-                          onClick={() => void saveDevEdit()}
-                        >
-                          Save
-                        </button>
-                        <button class="btn ghost sm" onClick={() => setDevEdit(null)}>
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      <div class="pm-sub">
-                        {p.repo_path ?? p.repo ?? (p.registered ? '—' : 'on disk, unregistered')}
-                      </div>
-                      {p.config_dir && (
-                        <div class="pm-sub" data-test="pm-account" title="CLAUDE_CONFIG_DIR">
-                          account: {p.config_dir}
-                        </div>
-                      )}
-                      {p.dev_server && (
-                        <div class="pm-sub" data-test="pm-dev" title="Dashboard Start/Stop command">
-                          dev: {p.dev_server.start}
-                          {p.dev_server.url ? ` → ${p.dev_server.url}` : ''}
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-                {!ed && (
-                  <div class="pm-actions">
-                    {p.repo_path && (
-                      <a
-                        class="iconbtn"
-                        data-test="pm-open"
-                        title={`Open ${p.repo_path} in VS Code`}
-                        href={`vscode://file${p.repo_path}`}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        ↗
-                      </a>
-                    )}
-                    {p.registered && !p.active && (
-                      <button
-                        class="btn ghost sm"
-                        data-test="pm-switch"
-                        disabled={rowBusy}
-                        onClick={() => props.onSwitch(p.project_id)}
-                      >
-                        Switch
-                      </button>
-                    )}
-                    {p.registered && (
-                      <>
-                        <button
-                          class="btn ghost sm"
-                          data-test="pm-rename"
-                          disabled={rowBusy}
-                          onClick={() =>
-                            setEdit({ id: p.project_id, field: 'name', value: p.name })
-                          }
-                        >
-                          Rename
-                        </button>
-                        <button
-                          class="btn ghost sm"
-                          data-test="pm-repoint"
-                          disabled={rowBusy}
-                          onClick={() =>
-                            setEdit({ id: p.project_id, field: 'repo', value: p.repo ?? '' })
-                          }
-                        >
-                          Re-point
-                        </button>
-                        <button
-                          class="btn ghost sm"
-                          data-test="pm-account"
-                          disabled={rowBusy}
-                          title="Set the Claude account (CLAUDE_CONFIG_DIR) for this project"
-                          onClick={() =>
-                            setEdit({
-                              id: p.project_id,
-                              field: 'config_dir',
-                              value: p.config_dir ?? '',
-                            })
-                          }
-                        >
-                          Account
-                        </button>
-                        <button
-                          class="btn ghost sm"
-                          data-test="pm-dev-server"
-                          disabled={rowBusy}
-                          title="Configure a local dev-server the dashboard can Start/Stop"
-                          onClick={() =>
-                            setDevEdit({
-                              id: p.project_id,
-                              start: p.dev_server?.start ?? '',
-                              stop: p.dev_server?.stop ?? '',
-                              url: p.dev_server?.url ?? '',
-                            })
-                          }
-                        >
-                          Dev server
-                        </button>
-                        {confirmRemove === p.project_id ? (
-                          <span class="pm-confirm" data-test="pm-confirm-remove">
-                            <button
-                              class="btn danger sm"
-                              disabled={rowBusy}
-                              onClick={() => {
-                                setConfirmRemove(null);
-                                void run(p.project_id, () => api.removeProject(p.project_id));
-                              }}
-                            >
-                              Remove
-                            </button>
-                            <button class="btn ghost sm" onClick={() => setConfirmRemove(null)}>
-                              Keep
-                            </button>
-                          </span>
-                        ) : (
-                          <button
-                            class="btn danger sm"
-                            data-test="pm-remove"
-                            disabled={rowBusy || p.active}
-                            title={
-                              p.active
-                                ? 'switch to another project first'
-                                : 'unregister (keeps task data on disk)'
-                            }
-                            onClick={() => setConfirmRemove(p.project_id)}
-                          >
-                            Remove
-                          </button>
-                        )}
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-        <div class="modal-actions" style="justify-content:space-between">
-          <button class="btn sm" data-test="pm-add" onClick={props.onAdd}>
-            + Add / import project
-          </button>
-          <div style="display:flex;gap:8px">
-            {hasActive && (
-              <button
-                class="btn ghost sm"
-                data-test="pm-close-project"
-                title="Detach the active project (no project active)"
-                onClick={props.onCloseProject}
-              >
-                Close project
-              </button>
-            )}
-            <button class="btn ghost sm" onClick={props.onClose}>
-              Done
-            </button>
-          </div>
         </div>
       </div>
     </div>

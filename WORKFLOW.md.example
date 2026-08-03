@@ -1,5 +1,21 @@
 ---
 # Symphony-TS workflow contract. Copy to WORKFLOW.md and customize.
+#
+# TWO LAYERS. A bare `symphony` (from any directory) reads the GLOBAL file:
+#
+#   ~/.symphony/WORKFLOW.md   the project registry (`projects:`) + every global default.
+#                             This is the file the multi-project host loads and writes back to.
+#   <repo>/WORKFLOW.md        OPTIONAL per-project layer: overrides + that project's prompt body.
+#                             Merged OVER the global file for that project only.
+#
+# Host-owned keys are ignored in the per-project layer (they belong to the global file):
+#   projects, tracker.data_root, tracker.project_id, polling,
+#   agent.max_concurrent_agents, agent.max_concurrent_plans, project_workflow_filename
+#
+# Path resolution: `symphony --workflow <p>` loads exactly that file instead. Running in a directory
+# that still holds an old single-project WORKFLOW.md (one with `projects:`/`tracker.project_id`)
+# hoists it into ~/.symphony/WORKFLOW.md once, automatically — that file is never modified and stays
+# on as the per-project layer.
 tracker:
   kind: file
   # Local file store root — every project + its issues live under here as plain JSON.
@@ -24,16 +40,22 @@ tracker:
   # first active state), so the board shows work-in-progress immediately. Must be active; '' disables.
   in_progress_state: In Progress
 
-# Switchable projects for the dashboard's project switcher. The ACTIVE project is whichever
-# project_id/repo sit in `tracker`/`workspace` above; this registry is the set you can switch to
-# (and what "+ New project" appends to). Each entry = a project key + its own repo folder.
-# Switching live re-points the orchestrator (no restart). Managed from the dashboard — listed here
-# so it survives restarts.
+# The project registry. Every project here can run CONCURRENTLY — there is no single "active"
+# project any more. `open: true` (or the dashboard's Open/Close) gives a project its own live
+# Orchestrator/tracker/workspace/bridge socket, all sharing one global concurrency budget
+# (agent.max_concurrent_agents/max_concurrent_plans above). Managed from the dashboard's project
+# switcher ("+ New project" appends here) — listed here so the open set survives restarts.
 projects:
   # - name: Backend
   #   project_id: backend       # the project's dir key under <data_root>/projects/
   #   repo: ~/code/backend
-  #   identifier: BE            # issue id prefix → BE-1, BE-2, …
+  #   identifier: BE            # issue id prefix → BE-1, BE-2, … (omit → derived from the name)
+  #   open: true                # host auto-opens (and keeps running) this project at startup
+  #   workflow: ~/code/backend/WORKFLOW.md   # this project's own overrides+prompt file
+  #                                          # (default: <repo>/<project_workflow_filename>, i.e.
+  #                                          # <repo>/WORKFLOW.md — the per-project layer above)
+  #   limits: { max_concurrent_agents: 2 }   # per-project ceiling; clamps but never raises the
+  #                                          # global agent.max_concurrent_agents/max_concurrent_plans
   #   config_dir: ~/.claude-personal   # per-project Claude account (CLAUDE_CONFIG_DIR); overrides
   #                                    # agent.config_dir. Selects which local Claude login this
   #                                    # project's agent runs use. (A shell alias like `claude-personal`
@@ -118,8 +140,9 @@ plan:
   # system_prompt: |       # override the built-in read-only planning contract
   #   <role>You are ...</role>
 
-# Root for raw tmux session logs (run.jsonl/err.log per turn). Default: <tmpdir>/symphony_logs.
-# Override at launch with `--logs-root <dir>`.
+# Root for raw tmux session logs (run.jsonl/err.log per turn), namespaced per project as
+# <logs_root>/<project_id>. Default: <tmpdir>/symphony_logs. No CLI flag — set it here, or pin an
+# individual project's own log dir with that project's `logs_root:` entry above.
 # logs_root: ~/code/symphony-logs
 
 server:

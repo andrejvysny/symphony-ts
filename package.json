@@ -19,7 +19,7 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "typecheck": "pnpm -r exec tsc --noEmit",
+    "typecheck": "pnpm -r typecheck",
     "release:pack": "pnpm --filter @andrejvysny/symphony exec clean-publish --package-manager npm --files \"dist/**/*.map\"",
     "release:publish": "pnpm build && pnpm release:pack"
   },

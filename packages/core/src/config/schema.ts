@@ -16,8 +16,8 @@ export const trackerSchema = z
     kind: z.string().default('file'),
     /** `file` store root (resolved to ~/.symphony when omitted); per-project data lives under it. */
     data_root: z.string().optional(),
-    /** Active project key — a slug naming the project's dir under `data_root`. Unset = no active
-     *  project (the dashboard prompts to create/open one); there is no implicit "default" project. */
+    /** Legacy: the single active project. Superseded by projects[].open; read only by the one-time
+     *  migration. A slug naming the project's dir under `data_root`. */
     project_id: z.string().optional(),
     active_states: z.array(z.string()).default(DEFAULT_ACTIVE_STATES),
     terminal_states: z.array(z.string()).default(DEFAULT_TERMINAL_STATES),
@@ -50,6 +50,16 @@ export const devServerSchema = z
   })
   .strict();
 
+export const workspaceModes = ['single_dir', 'worktree'] as const;
+
+/** Per-project concurrency ceilings — clamped AGAINST the global `agent.*` caps, never raising them. */
+export const projectLimitsSchema = z
+  .object({
+    max_concurrent_agents: z.number().int().positive().optional(),
+    max_concurrent_plans: z.number().int().positive().optional(),
+  })
+  .strict();
+
 /**
  * A registered project the dashboard can switch between. A project = a `project_id` (its dir key
  * under the file store's `data_root`) plus its own git repo folder. The *active* project is the one
@@ -79,6 +89,18 @@ export const projectEntrySchema = z
      * "Open" button for (e.g. `http://localhost:5173`). Not the agent — purely an operator convenience.
      */
     dev_server: devServerSchema.optional(),
+    /** The host auto-opens and keeps this project running. Replaces tracker.project_id. */
+    open: z.boolean().default(false),
+    /** This project's own WORKFLOW.md (overrides + Liquid body). Defaults to <repo>/WORKFLOW.md. */
+    workflow: z.string().optional(),
+    /** Migration pin: unset ⇒ `<global workspace.root>/<project_id>`. */
+    workspace_root: z.string().optional(),
+    /** Migration pin: unset ⇒ `<global logs_root>/<project_id>`. */
+    logs_root: z.string().optional(),
+    /** Per-project workspace mode; unset inherits the global `workspace.mode`. */
+    workspace_mode: z.enum(workspaceModes).optional(),
+    /** Per-project concurrency ceilings (clamped against the global caps). */
+    limits: projectLimitsSchema.optional(),
   })
   .strict();
 
@@ -87,8 +109,6 @@ export const pollingSchema = z
     interval_ms: z.number().int().positive().default(30_000),
   })
   .strict();
-
-export const workspaceModes = ['single_dir', 'worktree'] as const;
 
 export const workspaceSchema = z
   .object({
@@ -367,6 +387,8 @@ export const configSchema = z
     projects: z.array(projectEntrySchema).default([]),
     /** Root dir for raw tmux session logs. Resolved to <tmpdir>/symphony_logs when omitted. */
     logs_root: z.string().optional(),
+    /** Filename of a project's own overrides+prompt file, looked up inside its repo. */
+    project_workflow_filename: z.string().default('WORKFLOW.md'),
     polling: pollingSchema.prefault({}),
     workspace: workspaceSchema.prefault({}),
     hooks: hooksSchema.prefault({}),
@@ -383,6 +405,7 @@ export const configSchema = z
 export type ParsedConfig = z.infer<typeof configSchema>;
 export type TrackerConfig = z.infer<typeof trackerSchema>;
 export type ProjectEntry = z.infer<typeof projectEntrySchema>;
+export type ProjectLimits = z.infer<typeof projectLimitsSchema>;
 export type DevServerConfig = z.infer<typeof devServerSchema>;
 export type AgentConfig = z.infer<typeof agentSchema>;
 export type PlanConfig = z.infer<typeof planSchema>;

@@ -21,7 +21,14 @@ behind one `CodingAgentBackend` interface — Claude Agent SDK and a CLI stream-
 - Gates (CI runs them in this order): `pnpm build && pnpm test && pnpm typecheck && pnpm lint && pnpm format:check`.
   `pnpm format` writes; `pnpm format:check` is the gate.
 - Single test file: `pnpm --filter @symphony/core exec vitest run src/orchestrator/orchestrator.test.ts`
-- Run it: `node apps/cli/dist/main.js ./WORKFLOW.md --port 4500` (after build), or `symphony ticket create "<title>" [--desc --state --priority]`. No services to start — state lives in `~/.symphony`.
+- Run it: `symphony --port 4500` (bare, from anywhere) — global multi-project mode: reads/writes
+  `~/.symphony/WORKFLOW.md` (the project registry + every global default) and hosts every `open: true`
+  project in one process. A repo's own `<repo>/WORKFLOW.md` is an OPTIONAL per-project overrides+prompt
+  layer merged over the global one (denylist below). `--workflow <p>` loads exactly that one file
+  instead (old single-project mode; `node apps/cli/dist/main.js ./WORKFLOW.md --port 4500` is this form
+  via a positional path, which one-time-migrates a legacy `projects:`/`tracker.project_id` file into
+  the global registry). `symphony ticket create "<title>" [--project <id>] [--desc --state --priority]`.
+  No services to start — state lives in `~/.symphony`.
 - `pnpm dev` — watch mode. Two URLs: **:4500** = orchestrator API + the built Preact SPA (production-style, no client HMR); **:5173** = Vite HMR dev server for frontend work (proxies `/api`, incl. SSE, to :4500). Open :5173 while editing `apps/dashboard/client`. (The dashboard's `dev` is `tsup --watch` with `clean:false` so it doesn't wipe the vite-built `dist/client`; `build` does an explicit `pnpm clean` first.)
 
 ## Architecture (the load-bearing parts)
@@ -32,6 +39,19 @@ behind one `CodingAgentBackend` interface — Claude Agent SDK and a CLI stream-
   dispatch, retry/backoff, reconcile (stall + tracker-state + blocked), startup cleanup, snapshot.
 - `orchestrator/worker.ts` — runs one issue: worktree → before_run → turn loop (≤ max_turns,
   continuation on same session) → after_run. Returns completed/blocked/failed/aborted.
+- `packages/core/src/host/` — supervises N concurrently-running projects in ONE process, sharing one
+  `SlotPool` budget (`slot-pool.ts`; see Invariants); `Orchestrator` itself stays single-project.
+  `ProjectHost` owns the registry + open/close/reopen lifecycle (`persistGlobal` serializes every write
+  to the global `~/.symphony/WORKFLOW.md`). `ProjectRuntime` (`project-runtime.ts`) is everything ONE
+  open project owns — its `Orchestrator`, tracker, workspace manager, bridge socket, dev server — built
+  by `ProjectHost.open()` and released by `close()`. `project-config.ts` composes a project's live
+  config (global ← the project's own `<repo>/WORKFLOW.md` ← its registry entry), stripping
+  `PROJECT_LAYER_DENYLIST` (`projects`, `tracker.data_root`, `tracker.project_id`, `polling`,
+  `agent.max_concurrent_agents`/`max_concurrent_plans`, `project_workflow_filename` — host-owned; a
+  per-project layer can't set them, and doing so logs a warning). `migrate-legacy-workflow.ts` /
+  `migrate-open-state.ts` (`config/`) are the one-time migrations `ProjectHost.start()` runs first (old
+  single-project `./WORKFLOW.md` → hoisted into the global registry; `tracker.project_id` →
+  `projects[].open: true`).
 - `packages/agent-backends` — the agent-agnostic seam. `backend.ts` defines `CodingAgentBackend` +
   the normalized `AgentEvent` vocabulary. `claude-sdk/` wraps the SDK; `cli-stream-json/` is the
   declarative-adapter + one-engine pattern (`agent-defs.ts` = config per agent, `engine.ts` spawns +
@@ -63,17 +83,25 @@ behind one `CodingAgentBackend` interface — Claude Agent SDK and a CLI stream-
   the `claude_code` preset on every turn; override via `agent.system_prompt`) + `builder.ts` (renders
   the per-issue `WORKFLOW.md` body via Liquid, plus continuation guidance). `agent.effort`/
   `agent.thinking` tune reasoning depth.
-- `apps/dashboard` — fastify JSON API (`src/server.ts`) + a **Preact + Vite SPA** (`client/`: kanban
-  `board`, `projects` switcher, `settings`, `agents`, `modals`) served from `dist`. Routes are read
-  endpoints (`/api/v1/state|meta|capabilities|projects|settings|board|states|labels|sessions`) plus a
-  few writes (`POST /api/v1/tickets`, `sessions/terminate-all`, `refresh`). The board can **live-switch
-  the active project**: the CLI passes `trackerFactory`/`mcpConfigFactory`/`workspaceManagerFactory` to
-  the orchestrator so `Orchestrator.switchProject(config)` atomically rebuilds tracker/MCP/workspace
-  without a restart.
-- `packages/core/src/tracker-bridge.ts` — a loopback **Unix-socket bridge** the CLI starts for the
-  file tracker. Out-of-process CLI agents (claude-cli/codex/opencode) drive the tracker through it so
-  the orchestrator process stays the **single writer** of the file store (no cross-process locking).
-  The in-process SDK backend skips the bridge and calls the executors directly.
+- `apps/dashboard` — fastify JSON API (`src/server.ts`, routes split under `src/routes/`) + a
+  **Preact + Vite SPA** (`client/`: kanban `board`, `projects` switcher, `settings`, `agents`,
+  `modals`) served from `dist`. Every per-project route is scoped under `/api/v1/projects/:projectId/…`
+  (state, meta, capabilities, board, issues, plan, orders, sessions, dev-server); host-level routes
+  (`/api/v1/system`, `/capabilities`, `/activity`, `/settings`, `/usage-limits`, `/events`, the
+  `projects` registry CRUD + `projects/:id/open|close`, `sessions/terminate-all`) are unscoped.
+  `/api/v1/events` is SSE v2: a `hello` event carries `server_id`/`api_version`/`seq`/`activity` for a
+  fresh client to paint from, then every event carries a monotonic `seq` from one shared `EventHub`
+  (per-project board changes debounced 200ms). There is no "active" project any more — the board
+  **opens/closes/view-switches** between projects instead of re-pointing a single orchestrator:
+  `apps/cli` builds one `DashboardHost` over a `ProjectHost`
+  (`packages/core/src/dashboard/{types,project-source,host,host-projects}.ts`, which replaced the old
+  single-project `dashboard-source.ts`), and the client's `setSelectedId` is a pure view switch (cached
+  paint + background revalidate) — no server call.
+- `packages/core/src/tracker-bridge.ts` — a loopback **Unix-socket bridge**, one PER OPEN PROJECT
+  (`<data_root>/sockets/<sanitized-project-key>.sock`, built by `ProjectHost.open()`). Out-of-process
+  CLI agents (claude-cli/codex/opencode) drive that project's tracker through it so the process stays
+  the **single writer** of the file store (no cross-process locking) even with N projects open at
+  once. The in-process SDK backend skips the bridge and calls the executors directly.
 - `packages/core/src/observability` — `createLogger` (pino; pretty by default, `--json-logs` for JSON).
 
 ## Conventions
@@ -174,8 +202,23 @@ default_profile` — the floor, threaded into the executor) via the atomic
   agentic loop, tracker tools run in-process (no bridge), with clean `resume`/`canUseTool`/`maxBudgetUsd`.
   The `cli-stream-json` adapter is for non-Claude agents (codex/opencode), which drive the tracker over
   the Unix-socket bridge.
-- `switchProject` is the **only** path that re-points tracker/repo scope. It swaps the orchestrator's
-  mutable tracker/config atomically and clears `resumeSessions` (sessions don't carry across projects).
+- **`ProjectHost` owns the lifecycle** — there is no more `switchProject`/single-active-project
+  re-pointing. `open(id)`/`close(id)`/`reopen(id)` build/tear down a whole `ProjectRuntime` (idempotent;
+  concurrent `open`s share one in-flight promise). `close` defaults to `graceful` (drain, wait ≤30s for
+  in-flight runs, then release); a timeout or `mode: 'abort'` stops immediately and writes each running
+  task's warm-resume checkpoint (`issue.resume`) via `orchestrator.stop({ checkpoint: true })`. `reopen`
+  = abort-close + open. `Orchestrator`'s `tracker`/`workspaceManager` are now `readonly`, set once by
+  `ProjectRuntime`; a live config change reaches an open project only via its `reload()` hook
+  (`ProjectComposer.reload`, driven by `ProjectHost.refreshAll`), which recomposes config/prompt but
+  never swaps the tracker or workspace manager instance. `acquireInstanceLock` is per `data_root`, not
+  per project — one process still holds exactly one, now guarding every project sharing that store.
+- Concurrency is ONE process-global `SlotPool` (`agent.max_concurrent_agents`/`max_concurrent_plans`)
+  shared by every open project's impl/plan runs, optionally clamped down — never up — per project via
+  `projects[].limits`; `single_dir` still structurally clamps a project's own `availableSlots` to 1 on
+  top of that. Each open project gets its own `<root>/<sanitizeProjectKey(project_id)>` worktree/log/
+  tmux subtree and its own bridge socket (`<data_root>/sockets/<key>.sock`) — a registry entry's
+  `workspace_root`/`logs_root` are migration pins that opt OUT of this namespacing (pre-multi-project
+  layouts), not something a fresh project needs to set.
 
 ## Docs & references
 
