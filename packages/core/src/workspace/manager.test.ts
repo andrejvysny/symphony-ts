@@ -118,4 +118,39 @@ describe('WorkspaceManager (real git worktrees)', () => {
     const ws2 = await wm.createForIssue(makeIssue({ id: '2', identifier: 'MT-2' }));
     expect(await pathExists(path.join(ws2.path, 'one.txt'))).toBe(false);
   }, 30_000);
+
+  it('reports a conflicting merge, leaves base clean, and keeps the branch', async () => {
+    const wm = new WorkspaceManager(
+      { root, repo, branch_prefix: 'symphony/', mode: 'worktree', merge_on_accept: true },
+      { timeout_ms: 60_000 },
+    );
+    await wm.init();
+    const commit = async (identifier: string, text: string) => {
+      const issue = makeIssue({ id: identifier, identifier });
+      const ws = await wm.createForIssue(issue);
+      await writeFile(path.join(ws.path, 'README.md'), text);
+      await execa('git', ['-c', 'user.name=T', '-c', 'user.email=t@e', 'commit', '-am', text], {
+        cwd: ws.path,
+      });
+      return { issue, ws };
+    };
+    const a = await commit('MT-1', 'a');
+    const b = await commit('MT-2', 'b');
+    expect(await wm.integrate(a.issue)).toEqual({ merged: true });
+    expect(await wm.integrate(b.issue)).toMatchObject({ merged: false, conflict: true });
+    const shared = path.join(root, '.repo');
+    const status = await execa('git', ['status', '--porcelain'], { cwd: shared });
+    expect(status.stdout).toBe('');
+    expect((await execa('git', ['show', 'main:README.md'], { cwd: shared })).stdout).toBe('a');
+
+    // The factory's direction, base into branch, names the files and leaves the branch usable.
+    expect(await wm.containsBase(b.issue)).toBe(false);
+    const before = await wm.treeState(b.ws.path);
+    expect(await wm.updateFromBase(b.issue)).toEqual({
+      conflict: true,
+      reason: 'conflicts with "main" in README.md',
+      base: 'main',
+    });
+    expect(await wm.treeState(b.ws.path)).toEqual(before);
+  }, 30_000);
 });

@@ -1,6 +1,7 @@
 import { Liquid } from 'liquidjs';
 import type { NormalizedIssue } from '@symphony/shared';
 import { ConfigError } from '@symphony/shared';
+import { factoryTicketBlock } from './factory-prompt.js';
 import { DEFAULT_PROMPT_STATE_NAMES, type PromptStateNames } from './system-prompt.js';
 
 // Pure task data + one protocol pointer — the operating contract itself lives in the system
@@ -66,6 +67,8 @@ export class PromptBuilder {
     }
     const attach = this.attachmentBlock(issue);
     if (attach) body = `${body}\n\n${attach}`;
+    const factory = factoryTicketBlock(issue);
+    if (factory) body = `${body}\n\n${factory}`;
     // If this ticket was planned and the operator approved the plan, append it so the implementation
     // agent follows the agreed approach instead of re-deriving one (plan mode → execution handoff).
     const plan = issue.plan;

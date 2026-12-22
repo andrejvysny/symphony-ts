@@ -14,6 +14,7 @@ export type {
   IssueComment,
   PlanStore,
   OrderStore,
+  FactoryStore,
   ComplexityWriter,
   EscalateResult,
 } from './tracker.js';
@@ -25,6 +26,7 @@ export {
   supportsActivity,
   supportsPlanStore,
   supportsOrderStore,
+  supportsFactoryStore,
   supportsComplexityWriter,
   refreshBlockerStates,
 } from './tracker.js';

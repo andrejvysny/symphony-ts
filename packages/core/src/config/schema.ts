@@ -143,7 +143,14 @@ export const hooksSchema = z
   .strict();
 
 export const agentBackendKinds = ['claude-sdk', 'claude-cli', 'codex-cli', 'opencode-cli'] as const;
-export const permissionModes = ['default', 'acceptEdits', 'bypassPermissions', 'plan'] as const;
+export const permissionModes = [
+  'default',
+  'acceptEdits',
+  'bypassPermissions',
+  'plan',
+  'dontAsk',
+  'auto',
+] as const;
 /** Claude settings layers the agent may inherit. `user` = host-global ~/.claude (non-hermetic). */
 export const settingSourceKinds = ['user', 'project', 'local'] as const;
 /** Per-ticket complexity ratings (profile keys). Order matters: escalation is upward-only. */
@@ -206,6 +213,12 @@ export const agentSchema = z
     default_profile: z.enum(complexityLevels).default('standard'),
     max_budget_usd: z.number().positive().optional(),
     permission_mode: z.enum(permissionModes).default('bypassPermissions'),
+    /**
+     * Claude Code `sandbox` settings passed through verbatim (claude-sdk only), e.g.
+     * `{ enabled: true, autoAllowBashIfSandboxed: true }`. In worktree mode commits write to the
+     * shared clone, so its path must be listed under `filesystem.allowWrite`.
+     */
+    sandbox: z.record(z.string(), z.unknown()).optional(),
     allowed_tools: z.array(z.string()).optional(),
     disallowed_tools: z.array(z.string()).optional(),
     /**
@@ -257,7 +270,7 @@ export const agentSchema = z
      * doesn't trip it (`turn_timeout_ms` stays the backstop for a truly hung tool). 0 disables.
      */
     idle_timeout_ms: z.number().int().nonnegative().default(300_000),
-    /** CLI backends: override the binary/base command. */
+    /** Override the agent binary. claude-sdk: which Claude Code to run (default: `claude` on PATH). */
     command: z.string().optional(),
     /**
      * Global default Claude config dir → `CLAUDE_CONFIG_DIR` for every agent run (SDK + CLI), selecting
@@ -357,6 +370,37 @@ export const orderSchema = z
   })
   .strict();
 
+/**
+ * Factory config: one specification → plan → tickets → implementation → independent verification →
+ * integration → whole-spec audit. Nothing runs until an operator starts a factory run. claude-sdk only.
+ */
+export const factorySchema = z
+  .object({
+    /** Start implementing as soon as the plan is valid, without the operator's approval. */
+    auto_approve: z.boolean().default(false),
+    /** Move verified tickets to Done unattended; false parks them, verified, for a human accept. */
+    auto_accept: z.boolean().default(true),
+    /**
+     * Shell command that must exit 0 before anything is merged, e.g. `pnpm build && pnpm test`. Run by
+     * Symphony itself (not by an agent) in the ticket's workspace and again on the integrated result.
+     */
+    verify_command: z.string().optional(),
+    verify_timeout_ms: z.number().int().positive().default(1_200_000),
+    /** Failed verifications a ticket may be reworked for before it is held for the operator. */
+    max_rework_rounds: z.number().int().nonnegative().default(3),
+    /** Rounds of gap-closing tickets after a whole-spec audit before the operator is asked. */
+    max_audit_rounds: z.number().int().nonnegative().default(2),
+    max_tickets: z.number().int().positive().default(40),
+    /** Largest accepted specification, in characters (it is sent to the planner whole). */
+    max_spec_chars: z.number().int().positive().default(400_000),
+    /** Pause the run once its tickets and its own agents together have cost this much. */
+    max_total_cost_usd: z.number().positive().optional(),
+    effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).default('high'),
+    /** Model for the planner, verifiers and auditor (falls back to `agent.model`). */
+    model: z.string().optional(),
+  })
+  .strict();
+
 export const serverSchema = z
   .object({
     port: z.number().int().nonnegative().optional(),
@@ -395,6 +439,7 @@ export const configSchema = z
     agent: agentSchema.prefault({}),
     plan: planSchema.prefault({}),
     order: orderSchema.prefault({}),
+    factory: factorySchema.prefault({}),
     server: serverSchema.optional(),
     worker: workerSchema.optional(),
     codex: codexSchema.optional(),
@@ -410,6 +455,7 @@ export type DevServerConfig = z.infer<typeof devServerSchema>;
 export type AgentConfig = z.infer<typeof agentSchema>;
 export type PlanConfig = z.infer<typeof planSchema>;
 export type OrderConfig = z.infer<typeof orderSchema>;
+export type FactoryConfig = z.infer<typeof factorySchema>;
 export type WorkspaceConfig = z.infer<typeof workspaceSchema>;
 export type HooksConfig = z.infer<typeof hooksSchema>;
 export type ServerConfig = z.infer<typeof serverSchema>;

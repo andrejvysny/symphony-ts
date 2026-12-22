@@ -82,3 +82,15 @@ export {
   type OrderSubmission,
   type OrderSubmissionTicket,
 } from './mcp/sdk-order-tools.js';
+export {
+  buildFactorySdkMcpServer,
+  validateSpecPlan,
+  validateVerdict,
+  validateAudit,
+  verdictPasses,
+  GATE_REQUIREMENT,
+  type FactoryToolDeps,
+  type VerdictSubmission,
+  type AuditSubmission,
+  type AuditContext,
+} from './mcp/sdk-factory-tools.js';
