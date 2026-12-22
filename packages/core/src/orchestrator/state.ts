@@ -33,6 +33,8 @@ export interface RunningEntry {
   /** Set once this run's token usage has been persisted, so a stop-flush + exit handler don't
    * double-count (persistUsage accumulates prior+delta, so it must run at most once per run). */
   usageFlushed?: boolean;
+  /** When the ticket was first seen parked in the review state while this run was still going. */
+  parkedAt?: number;
   /**
    * The global concurrency slot this run holds. Acquired SYNCHRONOUSLY at the dispatch decision
    * point and installed here before the first `await`, so no two projects can observe the same free

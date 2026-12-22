@@ -7,7 +7,13 @@
  */
 
 import type { AgentEvent } from '@symphony/agent-backends';
-import type { IssuePlan, OrderRun, PlanTextAnchor } from '@symphony/shared';
+import type {
+  FactoryDetail,
+  FactoryRun,
+  IssuePlan,
+  OrderRun,
+  PlanTextAnchor,
+} from '@symphony/shared';
 import {
   supportsActivity,
   supportsBoard,
@@ -21,6 +27,7 @@ import {
   type LabelInfo,
   type Tracker,
 } from '@symphony/tracker';
+import type { FactoryAction, FactoryResult, StartFactoryInput } from '../factory/controller.js';
 import type { DevServerStatus } from '../dev-server/manager.js';
 import type { ProjectRuntime } from '../host/project-runtime.js';
 import type {
@@ -124,6 +131,11 @@ export interface ProjectSource {
     released?: boolean;
   }>;
   cancelOrder(runId: string): Promise<{ cancelled: boolean }>;
+  // ---- factory (specification → verified code) ----
+  listFactories(): Promise<FactoryRun[]>;
+  getFactory(runId: string): Promise<FactoryDetail | null>;
+  startFactory(input: StartFactoryInput): Promise<FactoryResult>;
+  factoryAction(runId: string, action: FactoryAction): Promise<FactoryResult>;
   // ---- dev server ----
   /**
    * Current state of this project's dev-server process. READ-ONLY here: start/stop live on
@@ -187,6 +199,7 @@ export function buildProjectSource(runtime: ProjectRuntime): ProjectSource {
         write: supportsIssueWriter(t) && supportsIssueCreation(t),
         order: cfg.order.enabled && cfg.agent.backend === 'claude-sdk' && supportsOrderStore(t),
         dev_server: !!runtime.devServer() && devServerConfigured(runtime),
+        factory: orchestrator.factory.unavailable() === null,
         plan: cfg.agent.backend === 'claude-sdk' && supportsPlanStore(t),
       };
     },
@@ -205,6 +218,7 @@ export function buildProjectSource(runtime: ProjectRuntime): ProjectSource {
         merge_failures: snap.merge_failures.length,
         plan_running: orchestrator.planRunCount(),
         order_running: orchestrator.orderRunCount(),
+        factory_running: orchestrator.factory.stageCount(),
         dev_server_running: runtime.devServer()?.isRunning() ?? false,
         running_issues: snap.running.map((r) => ({
           issue_id: r.issue_id,
@@ -394,6 +408,12 @@ export function buildProjectSource(runtime: ProjectRuntime): ProjectSource {
     approveOrder: (runId, finalOrder, release) =>
       orchestrator.approveOrder(runId, finalOrder, release),
     cancelOrder: (runId) => orchestrator.cancelOrder(runId),
+
+    // ---- factory ----
+    listFactories: () => orchestrator.factory.runsForDisplay(),
+    getFactory: (runId) => orchestrator.factory.detail(runId),
+    startFactory: (input) => orchestrator.factory.start(input),
+    factoryAction: (runId, action) => orchestrator.factory[action](runId),
 
     // ---- dev server ----
     devServerStatus(): DevServerStatus {

@@ -18,6 +18,7 @@ import {
 import {
   FACTORY_ACTIVE_STATUSES,
   type ErrorCategory,
+  type FactoryDetail,
   type FactoryPlan,
   type FactoryRun,
   type IssueFactory,
@@ -115,6 +116,8 @@ type StageResult =
 
 export type FactoryResult = { ok: true; run: FactoryRun } | { ok: false; error: string };
 
+export type FactoryAction = 'approve' | 'pause' | 'resume' | 'cancel';
+
 export interface StartFactoryInput {
   spec: string;
   specName: string;
@@ -126,6 +129,12 @@ const MAX_STAGE_FAILURES = 3;
 
 /** Tools a judge has no use for: it reports, and nobody is there to answer it. */
 const JUDGE_DISALLOWED = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'AskUserQuestion'];
+
+function omit<T extends object, K extends keyof T>(value: T, ...keys: K[]): Omit<T, K> {
+  const copy = { ...value };
+  for (const k of keys) delete copy[k];
+  return copy;
+}
 
 type FactoryTracker = Tracker & FactoryStore & BoardReader & IssueWriter & IssueCreator;
 
@@ -142,6 +151,7 @@ export class FactoryController {
   /** Write-through cache: this process is the store's only writer. */
   private readonly runs = new Map<string, FactoryRun>();
   private loaded = false;
+  private loading: Promise<void> | undefined;
   private stopped = false;
   private readonly stages = new Map<string, Stage>();
   /** Stage key → earliest next start after a failure. */
@@ -169,15 +179,61 @@ export class FactoryController {
     return this.stages.size;
   }
 
-  /** Live stage agents, for the dashboard. The key addresses the live log. */
-  liveStages(runId: string): Array<{ key: string; kind: StageKind; issueId?: string }> {
-    return [...this.stages.values()]
-      .filter((s) => s.runId === runId)
-      .map((s) => ({
-        key: s.key,
-        kind: s.kind,
-        ...(s.issueId !== undefined ? { issueId: s.issueId } : {}),
-      }));
+  /** All runs, newest first, also before the first poll has loaded them. */
+  async runsForDisplay(): Promise<FactoryRun[]> {
+    await this.load();
+    return this.list();
+  }
+
+  async detail(runId: string): Promise<FactoryDetail | null> {
+    await this.load();
+    const run = this.runs.get(runId);
+    if (!run) return null;
+    const issues = await this.issuesOf(runId);
+    return {
+      run,
+      tickets: issues
+        .sort((a, b) => (a.rank ?? 0) - (b.rank ?? 0))
+        .map((i) => ({
+          key: i.factory!.key,
+          id: i.id,
+          identifier: i.identifier,
+          title: i.title,
+          state: i.state,
+          blockedBy: i.blockedBy.map((b) => b.identifier ?? b.id),
+          reworkRounds: i.factory!.reworkRounds,
+          verified: i.factory!.verified === true,
+          held: i.held?.reason ?? null,
+          costUsd: i.usage?.costUsd ?? 0,
+        })),
+      stages: [...this.stages.values()]
+        .filter((s) => s.runId === runId)
+        .map((s) => ({
+          key: s.key,
+          kind: s.kind,
+          ...(s.issueId !== undefined ? { issueId: s.issueId } : {}),
+        })),
+      costUsd: this.cost(run, issues),
+      stuck: this.isStuck(run, issues),
+    };
+  }
+
+  /** True when no open ticket can move without the operator: all are held, waiting or behind one. */
+  private isStuck(run: FactoryRun, issues: NormalizedIssue[]): boolean {
+    if (run.status !== 'running' || run.paused || run.attention === undefined) return false;
+    if (this.halted.has(run.runId)) return true;
+    if ([...this.stages.values()].some((s) => s.runId === run.runId)) return false;
+    const done = (i: NormalizedIssue): boolean =>
+      this.host.config().tracker.terminal_states.includes(i.state) &&
+      this.host.mergeFailure(i.id) === undefined;
+    const byId = new Map(issues.map((i) => [i.id, i]));
+    return !issues.some(
+      (i) =>
+        !this.host.config().tracker.terminal_states.includes(i.state) &&
+        i.held === undefined &&
+        i.factory!.verified !== true &&
+        i.blockedBy.every((b) => !byId.has(b.id) || done(byId.get(b.id)!)),
+    );
   }
 
   stageEntry(key: string): RunningEntry | undefined {
@@ -285,7 +341,8 @@ export class FactoryController {
   /** Continue a paused run, or give a failed / needs-attention run another go. */
   async resume(runId: string): Promise<FactoryResult> {
     return this.act(runId, (run) => {
-      const { paused, error: _e, errorCategory: _c, attention: _a, ...rest } = run;
+      const { paused } = run;
+      const rest = omit(run, 'paused', 'error', 'errorCategory', 'attention');
       if (FACTORY_ACTIVE_STATUSES.includes(run.status))
         return paused ? { ...rest, stageFailures: 0 } : 'the run is not paused';
       if (run.status !== 'failed' && run.status !== 'needs_attention')
@@ -439,8 +496,7 @@ export class FactoryController {
     for (const i of open) {
       // Sent back by the operator after it had passed: whatever comes next needs a new verdict.
       if (i.factory!.verified && cfg.active_states.includes(i.state)) {
-        const { verified: _v, ...factoryMeta } = i.factory!;
-        await this.patchFactory(i, factoryMeta);
+        await this.patchFactory(i, omit(i.factory!, 'verified'));
       }
       if (i.held !== undefined) {
         held = true;
@@ -455,7 +511,7 @@ export class FactoryController {
     else this.halted.delete(run.runId);
     const text = attention.join('\n');
     if (text !== (run.attention ?? '')) {
-      const { attention: _old, ...rest } = run;
+      const rest = omit(run, 'attention');
       await this.save(text ? { ...rest, attention: text } : rest);
     }
 
@@ -966,11 +1022,17 @@ export class FactoryController {
       : null;
   }
 
-  private async load(): Promise<void> {
-    if (this.loaded) return;
-    const tracker = this.tracker();
-    if (tracker) for (const run of await tracker.listFactories()) this.runs.set(run.runId, run);
-    this.loaded = true;
+  /** Read the store once; shared, so a late second read cannot undo a save made in between. */
+  private load(): Promise<void> {
+    this.loading ??= (async () => {
+      const tracker = this.tracker();
+      if (tracker) for (const run of await tracker.listFactories()) this.runs.set(run.runId, run);
+      this.loaded = true;
+    })().catch((e: unknown) => {
+      this.loading = undefined;
+      throw e;
+    });
+    return this.loading;
   }
 
   private activeRun(): FactoryRun | undefined {

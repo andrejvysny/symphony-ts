@@ -93,7 +93,7 @@ export class ProjectHost {
    * size the shared pools, clear stale bridge sockets, then open every `open: true` project. One
    * project failing to open never blocks the others.
    */
-  async start(): Promise<void> {
+  async start(opts?: { only?: readonly string[] }): Promise<void> {
     await this.ensureGlobalLoaded();
     const config = this.globalConfig();
     // Probe on a CLONE first so the (idempotent) migration only costs a file write when it changes
@@ -107,9 +107,11 @@ export class ProjectHost {
     }
     this.resizePools();
     await sweepStaleSockets(this.globalConfig().tracker.data_root);
-    const openIds = this.globalConfig()
-      .projects.filter((p) => p.open)
-      .map((p) => p.project_id);
+    const openIds =
+      opts?.only ??
+      this.globalConfig()
+        .projects.filter((p) => p.open)
+        .map((p) => p.project_id);
     await Promise.allSettled(openIds.map((id) => this.open(id)));
   }
 

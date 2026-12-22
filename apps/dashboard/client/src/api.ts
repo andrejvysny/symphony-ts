@@ -26,6 +26,10 @@ import type {
   IssueDetailDTO,
   IssueEdit,
   LabelInfo,
+  FactoryAction,
+  FactoryDetailDTO,
+  FactoryResultDTO,
+  FactoryRunDTO,
   OrderDTO,
   PlanDTO,
   PlanTextAnchor,
@@ -216,6 +220,16 @@ export interface ProjectApi {
   }>;
   cancelOrder(runId: string): Promise<{ cancelled: boolean }>;
   orderLogStream(runId: string): EventSource;
+  // factory
+  listFactories(): Promise<FactoryRunDTO[]>;
+  getFactory(runId: string): Promise<FactoryDetailDTO>;
+  startFactory(input: {
+    spec: string;
+    spec_name: string;
+    auto_approve: boolean;
+  }): Promise<FactoryResultDTO>;
+  factoryAction(runId: string, action: FactoryAction): Promise<FactoryResultDTO>;
+  factoryLogStream(stage: string): EventSource;
   // dev server
   devServerStatus(): Promise<DevServerStatus>;
   startDevServer(): Promise<{ started: boolean; reason?: string }>;
@@ -350,6 +364,23 @@ export function projectApi(projectId: string): ProjectApi {
     cancelOrder: (runId) =>
       send(`${order(runId)}/cancel`, 'POST').then((r) => jsonOrThrow<{ cancelled: boolean }>(r)),
     orderLogStream: (runId) => new EventSource(`${order(runId)}/logs`),
+
+    // ---- factory ----
+    listFactories: () => getJson<{ runs: FactoryRunDTO[] }>(`${base}/factory`).then((d) => d.runs),
+    getFactory: (runId) =>
+      getJson<FactoryDetailDTO>(`${base}/factory/${encodeURIComponent(runId)}`),
+    startFactory: async (input) => {
+      const r = await send(`${base}/factory`, 'POST', input);
+      return r.status === 201 || r.status === 409
+        ? ((await r.json()) as FactoryResultDTO)
+        : fail(r);
+    },
+    factoryAction: (runId, action) =>
+      send(`${base}/factory/${encodeURIComponent(runId)}/${action}`, 'POST').then((r) =>
+        planResult<FactoryResultDTO>(r),
+      ),
+    factoryLogStream: (stage) =>
+      new EventSource(`${base}/factory-stages/${encodeURIComponent(stage)}/logs`),
 
     // ---- dev server ----
     devServerStatus: () => getJson<DevServerStatus>(`${base}/dev-server`),

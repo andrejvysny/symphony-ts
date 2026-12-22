@@ -16,6 +16,7 @@ import {
   installFetch,
   project,
   projectActivity,
+  projectCaps,
   type FetchStub,
 } from './test-support.js';
 
@@ -158,6 +159,58 @@ describe('closed project', () => {
       expect(
         fetchStub.calls.some((c) => c.url === '/api/v1/projects/p1/open' && c.method === 'POST'),
       ).toBe(true),
+    );
+  });
+});
+
+describe('factory tab', () => {
+  it('shows a plan awaiting approval and approves it', async () => {
+    fetchStub = installFetch({
+      projects: [project('p1', 'Project One')],
+      activity: activity([projectActivity('p1')]),
+      scoped: {
+        p1: {
+          capabilities: projectCaps({ factory: true }),
+          factory: {
+            run: {
+              runId: 'f1',
+              status: 'awaiting_approval',
+              specName: 'spec.md',
+              audits: [],
+              createdAt: new Date(0).toISOString(),
+              plan: {
+                summary: 'A small tool',
+                requirements: [{ id: 'R1', text: 'It adds' }],
+                outOfScope: [],
+                assumptions: ['Integers only'],
+                tickets: [
+                  {
+                    key: 'add',
+                    title: 'Add numbers',
+                    acceptance: ['1+1 is 2'],
+                    requirementIds: ['R1'],
+                    blockedBy: [],
+                    complexity: 'simple',
+                  },
+                ],
+              },
+            },
+            tickets: [],
+            stages: [],
+            costUsd: 0.5,
+            stuck: false,
+          },
+        },
+      },
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByTestId('tab-factory'));
+    const plan = await screen.findByTestId('factory-plan');
+    expect(plan.textContent).toContain('Add numbers');
+    expect(plan.textContent).toContain('Integers only');
+    fireEvent.click(screen.getByTestId('factory-approve'));
+    await waitFor(() =>
+      expect(fetchStub.matching('/factory/f1/approve').map((c) => c.method)).toEqual(['POST']),
     );
   });
 });

@@ -114,6 +114,28 @@ export interface IssueFactory {
   verified?: boolean;
 }
 
+/** A run's tickets and live agents, for the dashboard and CLI. */
+export interface FactoryDetail {
+  run: FactoryRun;
+  tickets: Array<{
+    key: string;
+    id: string;
+    identifier: string;
+    title: string;
+    state: string;
+    blockedBy: string[];
+    reworkRounds: number;
+    verified: boolean;
+    held: string | null;
+    costUsd: number;
+  }>;
+  /** Planner, verifiers and auditor at work now; `key` addresses the live log. */
+  stages: Array<{ key: string; kind: 'plan' | 'verify' | 'audit'; issueId?: string }>;
+  costUsd: number;
+  /** Nothing more happens until the operator acts on `run.attention`. */
+  stuck: boolean;
+}
+
 /** Statuses in which a run still has work of its own to do. */
 export const FACTORY_ACTIVE_STATUSES: readonly FactoryStatus[] = [
   'planning',

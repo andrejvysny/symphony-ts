@@ -9,6 +9,14 @@ export type {
   PlanTextAnchor,
 } from '@symphony/shared';
 
+export {
+  FACTORY_ACTIVE_STATUSES,
+  type FactoryDetail,
+  type FactoryRun,
+  type FactoryStatus,
+} from '@symphony/shared';
+export type { FactoryAction, FactoryResult, StartFactoryInput } from './factory/controller.js';
+
 // config
 export {
   configSchema,

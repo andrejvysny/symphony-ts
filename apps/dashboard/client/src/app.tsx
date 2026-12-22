@@ -12,6 +12,7 @@ import { Board, type Live } from './board.js';
 import { AgentDrawer, AgentsView } from './agents.js';
 import { CreateTicketModal, TicketModal } from './modals.js';
 import { PlanModal } from './plan.js';
+import { FactoryView } from './factory.js';
 import { SequenceView } from './sequence.js';
 import { CreateProjectModal, ProjectSwitcher } from './projects.js';
 import { ManageProjectsModal } from './manage-projects.js';
@@ -25,7 +26,7 @@ import { LiveDot, ThemeToggle } from './util.js';
 export function App() {
   const d = useDashboard();
   const [now, setNow] = useState(() => Date.now());
-  const [tab, setTab] = useState<'board' | 'agents' | 'sequence'>('board');
+  const [tab, setTab] = useState<'board' | 'agents' | 'sequence' | 'factory'>('board');
   const [usage, setUsage] = useState<ClaudeUsageLimits | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [createStateId, setCreateStateId] = useState<string | null>(null);
@@ -161,7 +162,8 @@ export function App() {
   const bars = Math.min(Math.max(maxAgents, running, 1), 8);
 
   const selectedRow = projects.find((p) => p.project_id === selectedId) ?? null;
-  const activeTab = tab === 'sequence' && !caps?.order ? 'board' : tab;
+  const activeTab =
+    (tab === 'sequence' && !caps?.order) || (tab === 'factory' && !caps?.factory) ? 'board' : tab;
   const ready = view?.status === 'ready' || (view?.status === 'error' && board !== null);
 
   return (
@@ -236,6 +238,15 @@ export function App() {
               >
                 Agents
               </button>
+              {caps?.factory && (
+                <button
+                  class={activeTab === 'factory' ? 'on' : ''}
+                  data-test="tab-factory"
+                  onClick={() => setTab('factory')}
+                >
+                  Factory
+                </button>
+              )}
               {caps?.order && (
                 <button
                   class={activeTab === 'sequence' ? 'on' : ''}
@@ -302,6 +313,13 @@ export function App() {
           <div class="err-banner" data-test="merge-failures">
             ⚠ Auto-merge failed for {snap.merge_failures.map((m) => m.issue_identifier).join(', ')}{' '}
             — the branch is preserved; merge it manually.
+          </div>
+        ) : null}
+
+        {snap?.usage_limited_until ? (
+          <div class="err-banner" data-test="usage-limited">
+            Claude usage limit reached — work continues automatically at{' '}
+            {new Date(snap.usage_limited_until).toLocaleString()}.
           </div>
         ) : null}
 
@@ -381,6 +399,14 @@ export function App() {
             issuesById={issuesById}
             now={now}
             onOpen={setAgentIssueId}
+          />
+        )}
+
+        {selectedId && board && activeTab === 'factory' && (
+          <FactoryView
+            key={selectedId}
+            onOpenTicket={(id) => setOpenIssue(issuesById.get(id) ?? null)}
+            onChanged={refresh}
           />
         )}
 

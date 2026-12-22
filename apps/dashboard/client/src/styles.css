@@ -3769,3 +3769,63 @@ body.resizing-x {
   display: flex;
   justify-content: flex-start;
 }
+
+/* ---- Factory tab (builds on the Sequence tab's layout) ---- */
+.fac-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.fac-gap {
+  flex: 1;
+}
+.fac-note {
+  margin: 0;
+  white-space: pre-line;
+}
+.fac-file,
+.fac-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--fg-2);
+}
+.fac-spec {
+  min-height: 260px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+.fac-ticket {
+  width: 100%;
+  font: inherit;
+  text-align: left;
+}
+.fac-list {
+  margin: 0 0 14px;
+  padding-left: 20px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--fg-1);
+}
+.plan-badge.fac-planning,
+.plan-badge.fac-materializing,
+.plan-badge.fac-running,
+.plan-badge.fac-auditing {
+  color: var(--blue);
+  border-color: var(--blue-lane);
+}
+.plan-badge.fac-completed {
+  color: var(--green);
+  border-color: var(--green-border);
+}
+.plan-badge.fac-awaiting_approval,
+.plan-badge.fac-paused,
+.plan-badge.fac-needs_attention {
+  color: var(--amber);
+  border-color: var(--amber-lane);
+}
+.plan-badge.fac-failed {
+  color: var(--rose);
+}

@@ -7,6 +7,7 @@
 import type {
   ActivityDTO,
   BoardData,
+  FactoryDetailDTO,
   HelloEvent,
   HostCapabilities,
   ProjectActivity,
@@ -46,6 +47,7 @@ export function projectCaps(over: Partial<ProjectCapabilities> = {}): ProjectCap
     board: true,
     write: true,
     order: false,
+    factory: false,
     dev_server: false,
     plan: false,
     ...over,
@@ -85,6 +87,7 @@ export function projectActivity(id: string, over: Partial<ProjectActivity> = {})
     merge_failures: 0,
     plan_running: 0,
     order_running: 0,
+    factory_running: 0,
     dev_server_running: false,
     running_issues: [],
     ...over,
@@ -186,6 +189,7 @@ export interface ScopedFixture {
   sessions?: { sessions: [] };
   meta?: RuntimeInfo;
   capabilities?: ProjectCapabilities;
+  factory?: FactoryDetailDTO;
   /** When set, EVERY scoped route for this project fails with this status+code. */
   fail?: { status: number; code: string };
 }
@@ -246,7 +250,11 @@ export function installFetch(options: FetchStubOptions): FetchStub {
           return Promise.resolve(jsonResponse(fx.meta ?? runtimeInfo()));
         case 'capabilities':
           return Promise.resolve(jsonResponse(fx.capabilities ?? projectCaps()));
+        case 'factory':
+          return Promise.resolve(jsonResponse({ runs: fx.factory ? [fx.factory.run] : [] }));
         default:
+          if (fx.factory && rest === `factory/${fx.factory.run.runId}`)
+            return Promise.resolve(jsonResponse(fx.factory));
           return Promise.resolve(jsonResponse({}));
       }
     }

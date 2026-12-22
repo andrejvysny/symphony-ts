@@ -186,6 +186,7 @@ describe('project scoping', () => {
       board: true,
       write: true,
       order: true,
+      factory: true,
       dev_server: false,
       plan: true,
     });
@@ -679,6 +680,31 @@ describe('scoped plan + sequence', () => {
 
     const list = await app.inject({ method: 'GET', url: `${A}/orders` });
     expect(list.json().orders).toEqual([]);
+    await app.close();
+  });
+
+  it('starts a factory run from spec text and maps refusals to 409', async () => {
+    const host = twoProjects();
+    const app = createDashboardServer(host);
+    const source = host.sources.get('alpha')!;
+    const post = (url: string, payload?: object) =>
+      app.inject({ method: 'POST', url: `${A}/factory${url}`, ...(payload ? { payload } : {}) });
+
+    expect((await post('', { spec: ' ' })).statusCode).toBe(400);
+    const started = await post('', { spec: '# S', spec_name: 's.md', auto_approve: true });
+    expect(started.statusCode).toBe(201);
+    expect(source.startFactory).toHaveBeenCalledWith({
+      spec: '# S',
+      specName: 's.md',
+      autoApprove: true,
+    });
+    const refused = await post('/f1/approve');
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json().error).toBe('not now');
+    expect(source.factoryAction).toHaveBeenCalledWith('f1', 'approve');
+    expect((await post('/f1/delete')).statusCode).toBe(404);
+    const missing = await app.inject({ method: 'GET', url: `${A}/factory/nope` });
+    expect(missing.statusCode).toBe(404);
     await app.close();
   });
 });

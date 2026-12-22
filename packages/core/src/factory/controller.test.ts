@@ -226,9 +226,11 @@ describe('FactoryController', () => {
     expect((await t.byTitle('Build b')).state).toBe('Todo');
     expect(t.wm.integrated).toEqual([]);
     expect(t.run().status).toBe('running');
+    expect((await t.orch().factory.detail(t.run().runId))!.stuck).toBe(true);
     // Releasing it gives the implementer another go.
     const before = t.calls.filter((c) => c.issueRef!.id === a.id).length;
     await t.orch().unblock(a.id);
+    expect((await t.orch().factory.detail(t.run().runId))!.stuck).toBe(false);
     await t.drive(() => t.calls.filter((c) => c.issueRef!.id === a.id).length > before);
   });
 

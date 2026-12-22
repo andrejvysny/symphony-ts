@@ -231,6 +231,8 @@ export interface ProjectCapabilities {
   order: boolean;
   /** A dev-server `start` command is configured AND this runtime owns a dev-server manager. */
   dev_server: boolean;
+  /** Factory runs (specification → verified code) can be started here. */
+  factory: boolean;
   /** Plan mode: claude-sdk + a tracker plan store. */
   plan: boolean;
 }
@@ -256,6 +258,8 @@ export interface ProjectActivity {
   merge_failures: number;
   plan_running: number;
   order_running: number;
+  /** Factory planner/verifier/auditor sessions in flight. */
+  factory_running: number;
   dev_server_running: boolean;
   running_issues: Array<{ issue_id: string; identifier: string; started_at: string }>;
 }

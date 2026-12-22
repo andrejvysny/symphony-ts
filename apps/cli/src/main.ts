@@ -17,12 +17,21 @@ import {
 } from '@symphony/core';
 import { startDashboard } from '@symphony/dashboard';
 import { supportsIssueCreation } from '@symphony/tracker';
+import {
+  askOnTerminal,
+  FACTORY_USAGE,
+  readSpec,
+  REMOTE_VERBS,
+  remoteFactory,
+  runFactory,
+} from './factory.js';
 import { openBrowser } from './open-browser.js';
 import {
   findProjectForCwd,
   gitToplevel,
   resolveTicketProject,
   resolveWorkflowSource,
+  type TicketProject,
   type WorkflowSource,
 } from './startup.js';
 import { runUpdate } from './update.js';
@@ -50,6 +59,9 @@ interface Args {
   flags: Map<string, string | boolean>;
 }
 
+/** Flags that never take a value, so `--auto-approve spec.md` leaves the file a positional. */
+const BOOLEAN_FLAGS = new Set(['auto-approve']);
+
 function parseArgs(argv: string[]): Args {
   const positionals: string[] = [];
   const flags = new Map<string, string | boolean>();
@@ -58,7 +70,7 @@ function parseArgs(argv: string[]): Args {
     if (a.startsWith('--')) {
       const key = a.slice(2);
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('--')) {
+      if (next !== undefined && !next.startsWith('--') && !BOOLEAN_FLAGS.has(key)) {
         flags.set(key, next);
         i++;
       } else {
@@ -152,24 +164,19 @@ async function runInit(args: Args): Promise<void> {
   );
 }
 
-async function runTicketCreate(args: Args): Promise<void> {
-  const title = args.positionals[2]; // ticket create <title>
-  if (!title) {
-    process.stderr.write(
-      'usage: symphony ticket create "<title>" [--project <id>] [--desc ..] [--state ..] [--priority N]\n',
-    );
-    process.exitCode = 1;
-    return;
-  }
+/** Load the registry and pick the project a one-shot subcommand is about; null = error printed. */
+async function pickProject(args: Args): Promise<{
+  store: WorkflowStore;
+  picked: Extract<TicketProject, { ok: true }>;
+} | null> {
   const source = workflowSource(args, stderrLogger, { quiet: true });
   if (!existsSync(source.path)) {
     process.stderr.write(
       `symphony: no WORKFLOW.md at ${source.path}\n` +
-        `Run \`symphony --port 4500\` and use "+ New project" to register a project before adding ` +
-        `tickets (or \`symphony init\` to scaffold a config first).\n`,
+        `Run \`symphony --port 4500\` and use "+ New project" to register a project first ` +
+        `(or \`symphony init\` to scaffold a config).\n`,
     );
-    process.exitCode = 1;
-    return;
+    return null;
   }
   const store = new WorkflowStore(source.path);
   const { config } = await store.load();
@@ -185,9 +192,26 @@ async function runTicketCreate(args: Args): Promise<void> {
   });
   if (!picked.ok) {
     process.stderr.write(`symphony: ${picked.error}\n`);
+    return null;
+  }
+  return { store, picked };
+}
+
+async function runTicketCreate(args: Args): Promise<void> {
+  const title = args.positionals[2]; // ticket create <title>
+  if (!title) {
+    process.stderr.write(
+      'usage: symphony ticket create "<title>" [--project <id>] [--desc ..] [--state ..] [--priority N]\n',
+    );
     process.exitCode = 1;
     return;
   }
+  const target = await pickProject(args);
+  if (!target) {
+    process.exitCode = 1;
+    return;
+  }
+  const { store, picked } = target;
   // The project's OWN effective config (registry entry over the global layer) — so the ticket lands
   // in the right `<data_root>/projects/<id>` with the right identifier + state names.
   const { config: projectConfig } = composeProjectConfig({
@@ -213,6 +237,86 @@ async function runTicketCreate(args: Args): Promise<void> {
   process.stdout.write(
     `created ${issue.identifier} (${issue.id}) in project ${picked.entry.project_id} (${picked.how})\n`,
   );
+}
+
+async function runFactoryCommand(args: Args): Promise<void> {
+  const [, verb, operand] = args.positionals;
+  const remote = REMOTE_VERBS.find((v) => v === verb);
+  const needsSpec = verb === 'run' || verb === 'start';
+  if ((verb !== 'run' && !remote) || (needsSpec && !operand)) {
+    process.stderr.write(FACTORY_USAGE);
+    process.exitCode = 1;
+    return;
+  }
+  const spec = needsSpec ? await readSpec(operand!) : undefined;
+  const autoApprove = args.flags.has('auto-approve');
+  const print = (line: string): void => void process.stdout.write(`${line}\n`);
+  const target = await pickProject(args);
+  if (!target) {
+    process.exitCode = 1;
+    return;
+  }
+  const { store, picked } = target;
+  const projectId = picked.entry.project_id;
+  const { config } = store.snapshot();
+
+  if (remote) {
+    const port = Number(args.flags.get('port') ?? config.server?.port ?? 4500);
+    process.exitCode = await remoteFactory({
+      baseUrl: `http://${config.server?.host ?? '127.0.0.1'}:${port}`,
+      projectId,
+      verb: remote,
+      ...(remote !== 'start' && operand !== undefined ? { runId: operand } : {}),
+      ...(spec ? { spec } : {}),
+      autoApprove,
+      print,
+    });
+    return;
+  }
+
+  if (!autoApprove && !process.stdin.isTTY) {
+    process.stderr.write(
+      'symphony: nobody can approve the plan here (no terminal) — pass --auto-approve\n',
+    );
+    process.exitCode = 1;
+    return;
+  }
+  let lock: InstanceLock | undefined;
+  if (config.tracker.kind === 'file' && config.tracker.data_root) {
+    try {
+      lock = await acquireInstanceLock(config.tracker.data_root);
+    } catch (e) {
+      throw new Error(
+        `${(e as Error).message}\nHand the specification to the running one: symphony factory start`,
+      );
+    }
+  }
+  const host = new ProjectHost({ globalStore: store, logger: stderrLogger });
+  const stop = async (): Promise<void> => {
+    await host.stop({ mode: 'abort' });
+    store.stop();
+    await lock?.release();
+  };
+  // Interrupting is safe: the run is on disk, and the same command continues it.
+  for (const signal of ['SIGINT', 'SIGTERM'] as const)
+    process.once(signal, () => void stop().finally(() => process.exit(130)));
+  let code = 1;
+  try {
+    // Only this project: a one-shot run must not start work elsewhere.
+    await host.start({ only: [projectId] });
+    const runtime = host.get(projectId);
+    if (runtime)
+      code = await runFactory({
+        factory: runtime.orchestrator.factory,
+        spec: spec!,
+        autoApprove,
+        ...(process.stdin.isTTY ? { confirm: askOnTerminal } : {}),
+        print,
+      });
+  } finally {
+    await stop();
+  }
+  process.exit(code);
 }
 
 /**
@@ -351,6 +455,10 @@ Usage:
   symphony [--port <n>] [--json-logs]                 Run the orchestrator (all projects)
   symphony init [path] [--force]                      Write a starter WORKFLOW.md
   symphony ticket create "<title>" [--project <id>] [--desc <t>] [--state <s>] [--priority <n>]
+  symphony factory run <spec.md> [--project <id>] [--auto-approve]
+                                                      Build a specification, then exit
+  symphony factory start <spec.md> | status | approve | pause | resume | cancel  [run-id]
+                                                      The same, through a running symphony
   symphony update [--check] [--pm <mgr>] [--registry <url>]   Self-update to the latest npm release
   symphony --version
 
@@ -359,7 +467,8 @@ Options:
   --open          Open the dashboard in your browser on startup (requires --port)
   --json-logs     Emit structured JSON logs instead of pretty logs
   --workflow <p>  Load THIS config file instead of the global one
-  --project <id>  ticket create: which registered project the ticket belongs to
+  --project <id>  ticket create, factory: which registered project (default: the one you are in)
+  --auto-approve  factory: build the plan without asking
   --check         update: only report whether a newer version exists (no install)
   --pm <mgr>      update: package manager to install with (npm|pnpm|bun|yarn; default: auto-detect)
   --registry <u>  update: npm registry to check (default: https://registry.npmjs.org)
@@ -405,6 +514,10 @@ async function main(argv: string[]): Promise<void> {
   }
   if (args.positionals[0] === 'ticket' && args.positionals[1] === 'create') {
     await runTicketCreate(args);
+    return;
+  }
+  if (args.positionals[0] === 'factory') {
+    await runFactoryCommand(args);
     return;
   }
   await runOrchestrator(args);

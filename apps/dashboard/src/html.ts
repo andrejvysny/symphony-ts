@@ -35,7 +35,7 @@ function projectCard(p) {
     '<h2>' + esc(p.project_id) +
     '<span class="badge' + (p.last_error ? ' err' : '') + '">' + esc(p.status ?? 'closed') + '</span></h2>' +
     '<div class="meta">running ' + p.running + ' · blocked ' + p.blocked + ' · retrying ' + p.retrying +
-    ' · plans ' + p.plan_running + ' · sequences ' + p.order_running +
+    ' · plans ' + p.plan_running + ' · sequences ' + p.order_running + ' · factory ' + p.factory_running +
     (p.merge_failures ? ' · merge failures ' + p.merge_failures : '') + '</div>' +
     (p.last_error ? '<div class="meta">' + esc(p.last_error) + '</div>' : '') +
     '</section>';

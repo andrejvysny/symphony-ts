@@ -113,6 +113,9 @@ export interface OrchestratorDeps {
   now?: () => number;
 }
 
+/** How long a run may continue once its ticket is parked for review. */
+const PARKED_GRACE_MS = 60_000;
+
 type StopIntent = 'terminal' | 'nonactive' | 'stall' | 'manual';
 
 /** Stall allowance multiplier for the pre-first-event setup phase (worktree clone / before_run). */
@@ -2876,6 +2879,14 @@ export class Orchestrator {
         entry.abort.abort();
       } else if (active.has(ref.state)) {
         entry.issue.state = ref.state;
+        delete entry.parkedAt;
+      } else if (
+        ref.state === this.config.tracker.review_state &&
+        this.now() - (entry.parkedAt ??= this.now()) < PARKED_GRACE_MS
+      ) {
+        // The agent has just parked its own ticket and is saying goodbye. Killing it now would lose
+        // the run's cost, which Claude Code reports only at the very end.
+        continue;
       } else {
         this.stopIntents.set(id, 'nonactive');
         entry.abort.abort();

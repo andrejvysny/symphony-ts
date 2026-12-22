@@ -76,6 +76,13 @@ behind one `CodingAgentBackend` interface — Claude Agent SDK and a CLI stream-
   resume). The plan persists on the issue's optional `plan` field (`PlanStore` tracker capability,
   text-quote-anchored comments). Approve moves Backlog→entry-lane and `builder.build()` injects the
   approved plan into the implementation prompt. UI: `apps/dashboard/client/src/plan.tsx`.
+- **Factory** (`packages/core/src/factory/`, claude-sdk only): one specification → plan → tickets →
+  implement/verify/merge → audit. `FactoryController` is a durable state machine (`FactoryRun`, stored
+  by the `FactoryStore` tracker capability at `<projectDir>/factory/<runId>/`); its `tick()` runs inside
+  the orchestrator's poll cycle and all writes go through `enqueue()`. Implementation reuses ordinary
+  tickets and `worker.ts`; planner, verifiers and auditor are "stages" on the plan slot pool, reporting
+  through `agent-backends/src/mcp/sdk-factory-tools.ts`. `gate.ts` runs `factory.verify_command`.
+  Surfaces: `apps/cli/src/factory.ts`, `routes/factory.ts`, `client/src/factory.tsx`.
 - `packages/core/src/workspace` — git worktrees off one shared clone, hooks, path-safety invariants.
 - `packages/core/src/config` + `workflow` — zod schema, `$VAR`/`~` resolution, WorkflowStore hot-reload
   (1s stat-poll, last-known-good on bad reload).
@@ -131,7 +138,7 @@ behind one `CodingAgentBackend` interface — Claude Agent SDK and a CLI stream-
   is not applied there).
 - The orchestrator is **mostly** read-only on the tracker — the agent moves tickets via the semantic
   tracker tools and may only set active + `review_state`, never a terminal state. The orchestrator
-  itself writes the tracker in six narrow spots: `markInProgressOnPickup` (entry-lane → In Progress on
+  itself writes the tracker in six narrow spots (plus the factory, below): `markInProgressOnPickup` (entry-lane → In Progress on
   dispatch, awaited), `finalizeTerminal` (worktree-mode merge-on-accept comment),
   `migrateDroppedStates` (one-time Rework/Merging → In Progress), `persistUsage` (cumulative
   per-task token/cost usage written onto the issue's `usage` field on every worker exit — best-effort),
@@ -192,7 +199,7 @@ default_profile` — the floor, threaded into the executor) via the atomic
 - **One delegation per task is the default.** `agent.max_turns` (default 2) is Symphony's per-task
   RE-PROMPT budget — turn 1 is the full delegation; turn 2 (only if the agent stops while the issue is
   still active) is a single finish-up nudge via `PromptBuilder.continuation`. The agent's OWN agentic
-  loop (planning/TodoWrite/tool calls) is uncapped per turn unless `agent.max_agent_steps` is set
+  loop (planning/tool calls) is uncapped per turn unless `agent.max_agent_steps` is set
   (maps to the SDK's `maxTurns`; `runOpts.maxTurns` is otherwise never set). Continuation re-dispatch is
   bounded by `agent.max_continuations` (default 1, `0` = unlimited): on exhaustion the issue is moved to
   `blocked` for operator input instead of looping — so a stuck task surfaces after ≤2 runs, not ~1000.
@@ -219,6 +226,22 @@ default_profile` — the floor, threaded into the executor) via the atomic
   tmux subtree and its own bridge socket (`<data_root>/sockets/<key>.sock`) — a registry entry's
   `workspace_root`/`logs_root` are migration pins that opt OUT of this namespacing (pre-multi-project
   layouts), not something a fresh project needs to set.
+
+## Factory invariants
+
+- The implementer never judges its own work. A ticket reaches Done only after the gate passes AND a
+  separate verifier meets every criterion, on the ticket's branch brought up to date with base. If base
+  moved meanwhile, it is checked again before the merge.
+- A judge's workspace is restored afterwards: verifiers and auditors cannot change what is merged.
+- The controller creates tickets, moves verified ones to Done and cancels them with the run. Agents
+  still never set a terminal state.
+- `mayDispatch` gates dispatch of a run's tickets (paused, materializing, cancelled). A blocker counts
+  as done only once it is merged (`mergeFailures`).
+- Git: always `openGit()` in `git-worktree.ts`. Plain simple-git RESOLVES on a conflicted merge, which
+  used to report conflicts as merged and delete the worktree.
+- Delivery only creates or moves the run's own branch in the user's repo; it never touches the checkout
+  or pushes to a remote.
+- A Claude usage limit is not a failure: it sets `usage_limited_until` and dispatch waits.
 
 ## Docs & references
 

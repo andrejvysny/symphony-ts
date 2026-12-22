@@ -117,6 +117,70 @@ export interface OrderDTO {
   updatedAt: string;
 }
 
+/** A factory run (mirrors @symphony/shared FactoryRun, as far as the UI shows it). */
+export interface FactoryRunDTO {
+  runId: string;
+  status:
+    | 'planning'
+    | 'awaiting_approval'
+    | 'materializing'
+    | 'running'
+    | 'auditing'
+    | 'completed'
+    | 'needs_attention'
+    | 'failed'
+    | 'cancelled';
+  specName: string;
+  plan?: {
+    summary: string;
+    requirements: Array<{ id: string; text: string }>;
+    outOfScope: Array<{ requirementId: string; reason: string }>;
+    assumptions: string[];
+    tickets: Array<{
+      key: string;
+      title: string;
+      acceptance: string[];
+      requirementIds: string[];
+      blockedBy: string[];
+      complexity: string;
+    }>;
+  };
+  audits: Array<{
+    round: number;
+    gatePassed: boolean | null;
+    requirements: Array<{ requirementId: string; status: string; evidence: string }>;
+    summary: string;
+  }>;
+  paused?: { reason: string; at: string };
+  attention?: string;
+  deliveredBranch?: string;
+  error?: string;
+  createdAt: string;
+}
+
+export interface FactoryDetailDTO {
+  run: FactoryRunDTO;
+  tickets: Array<{
+    key: string;
+    id: string;
+    identifier: string;
+    title: string;
+    state: string;
+    blockedBy: string[];
+    reworkRounds: number;
+    verified: boolean;
+    held: string | null;
+    costUsd: number;
+  }>;
+  stages: Array<{ key: string; kind: 'plan' | 'verify' | 'audit'; issueId?: string }>;
+  costUsd: number;
+  /** Nothing more happens until the operator acts on `run.attention`. */
+  stuck: boolean;
+}
+
+export type FactoryAction = 'approve' | 'pause' | 'resume' | 'cancel';
+export type FactoryResultDTO = { ok: true; run: FactoryRunDTO } | { ok: false; error: string };
+
 /** Ticket types offered in the UI (the breadcrumb badge); kept in sync with the server validator. */
 export const ISSUE_TYPES = ['bug', 'feature', 'task', 'enhancement', 'chore', 'docs'] as const;
 export type IssueType = (typeof ISSUE_TYPES)[number];
@@ -314,6 +378,8 @@ export interface StateSnapshot {
   retrying: SnapshotRetry[];
   /** Issues whose auto-merge on accept hit a conflict (worktree mode); branch preserved. */
   merge_failures?: SnapshotMergeFailure[];
+  /** Set while the Claude usage limit is exhausted: when dispatch continues (ISO). */
+  usage_limited_until?: string | null;
   /** Cumulative token/cost/time totals across the run. */
   codex_totals: CodexTotals;
 }
@@ -341,6 +407,8 @@ export interface ProjectCapabilities {
   order: boolean;
   /** A dev-server `start` command is configured → show the top-bar dev-server controls. */
   dev_server: boolean;
+  /** Factory runs (specification → verified code) → show the tab. */
+  factory: boolean;
   /** Plan mode (claude-sdk + a tracker plan store). */
   plan: boolean;
 }
@@ -451,6 +519,7 @@ export interface ProjectActivity {
   merge_failures: number;
   plan_running: number;
   order_running: number;
+  factory_running: number;
   dev_server_running: boolean;
   running_issues: Array<{ issue_id: string; identifier: string; started_at: string }>;
 }

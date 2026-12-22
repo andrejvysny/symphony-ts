@@ -35,6 +35,39 @@ applies config changes to ALREADY-open projects.
 
 To hack on Symphony itself instead, build from source — see [Develop](#develop) below.
 
+## Factory: a specification in, verified code out
+
+```bash
+cd my-repo                              # a repo registered as a project
+symphony factory run spec.md            # plan → your approval → build → verify → audit
+symphony factory run spec.md --auto-approve   # unattended; exit code 0 = complete and verified
+```
+
+```
+spec.md ─► planner ─► plan (you approve) ─► tickets with dependencies
+                                               │
+                 ┌─────────────────────────────┘
+                 ▼
+          implementer ─► verify_command ─► verifier (a separate agent) ─► merge ─► next tickets
+                 ▲             │ fails            │ rejects
+                 └── findings ─┴──────────────────┘
+                                               all merged
+                                                  ▼
+                   auditor checks every requirement ─► gaps become new tickets ─► done
+```
+
+- Tickets with no dependency between them are built in parallel in `workspace.mode: worktree`, and
+  one at a time in `single_dir`.
+- The agent that wrote the code never decides whether it is right. Set `factory.verify_command`
+  (for example `pnpm build && pnpm test`): Symphony runs it itself and merges nothing it rejects.
+- In worktree mode the result arrives in your repository as a new branch. Your checkout is not
+  touched and nothing is pushed.
+- A run survives restarts and waits out Claude usage limits. When it cannot continue on its own, it
+  says what it needs.
+
+Also in the dashboard's **Factory** tab. Settings: `factory:` in
+[`WORKFLOW.md.example`](./WORKFLOW.md.example); operation: [`docs/RUNBOOK.md`](./docs/RUNBOOK.md).
+
 ## Layout
 
 ```
@@ -158,12 +191,12 @@ stays the single writer of each project's file store even with several projects 
 reasoning with `agent.effort` (`low…max`) / `agent.thinking` (`adaptive`/`disabled`).
 
 **One delegation per task.** Symphony delegates a task to Claude Code in a single run and lets the
-agent's own loop do everything — plan (with its TodoWrite list), implement, verify, commit, and park
+agent's own loop do everything — plan (with its task list), implement, verify, commit, and park
 for review. It does not impose its own multi-step re-prompting: `agent.max_turns` defaults to `2` (one
 delegation + at most one finish-up nudge if the agent stops early) and `agent.max_continuations` to `1`
 (a still-unfinished task is surfaced to you as **blocked** rather than looping). The agent's internal
 step budget is uncapped unless you set `agent.max_agent_steps`. The dashboard's agent drawer renders the
-agent's live TodoWrite plan as a checklist. (The multi-turn/continuation machinery stays configurable —
+agent's live task list as a checklist. (The multi-turn/continuation machinery stays configurable —
 raise the caps — for future staged execution with blockers/ordering.)
 
 **Claude runs on the in-process Agent SDK** (`backend: claude-sdk`, the default): one `query()` runs the
@@ -196,13 +229,16 @@ Symphony drives the local Claude Code defensively (all knobs live under `agent.*
   timeout, idle, process-crash, …) with a derived `retryable` bit. Permanent failures go straight to
   **blocked** for operator input; transient ones retry on a **jittered** backoff up to
   `max_failure_retries` (default 5; `0` = unlimited), then block — no more infinite retry loops.
+- **Usage limits** — when the Claude plan's limit is exhausted, dispatch waits for the reset instead of
+  blocking every ticket; the dashboard shows when work continues.
 - **Idle watchdog** — `idle_timeout_ms` (default 5m, `0` disables) kills a turn whose stream goes silent
   (hung tool / upstream stall), far faster than the 1h hard `turn_timeout_ms`. It resets on every event,
   so long-but-active tool runs survive.
 - **Resume-on-failure** — a transient failure (or a continuation) resumes the agent's CLI session on the
   next attempt **when work was already done** (a tool ran), instead of restarting cold.
 - **Fail-fast detection** — the configured agent binary is PATH-probed once at startup (with a `--help`
-  capability probe); a missing binary skips dispatch with a clear reason. `agent.command` overrides the
+  capability probe); a missing binary skips dispatch with a clear reason. The Claude backend runs this installed `claude`,
+  not the copy bundled with the Agent SDK. `agent.command` overrides the
   binary (e.g. a wrapper or non-PATH `claude`).
 - **Hermetic by default, configurable** — `setting_sources` (default `['project','local']`) and
   `strict_mcp_config` (default true) keep per-issue runs reproducible and prevent inherited host MCP

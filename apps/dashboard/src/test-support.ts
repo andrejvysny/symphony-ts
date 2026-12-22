@@ -69,6 +69,7 @@ export function seededSnapshot(identifier = 'MT-1'): OrchestratorSnapshot {
       seconds_running: 12,
     },
     rate_limits: null,
+    usage_limited_until: null,
   };
 }
 
@@ -85,6 +86,7 @@ function activityFor(projectId: string): ProjectActivity {
     merge_failures: 0,
     plan_running: 0,
     order_running: 0,
+    factory_running: 0,
     dev_server_running: false,
     running_issues: [{ issue_id: 'r1', identifier: 'MT-1', started_at: new Date(0).toISOString() }],
   };
@@ -122,6 +124,7 @@ export function fakeProjectSource(projectId: string, identifier = 'MT-1'): Proje
       board: true,
       write: true,
       order: true,
+      factory: true,
       dev_server: false,
       plan: true,
     }),
@@ -208,6 +211,10 @@ export function fakeProjectSource(projectId: string, identifier = 'MT-1'): Proje
     resolvePlanComment: vi.fn().mockResolvedValue({ ok: true }),
     approvePlan: vi.fn().mockResolvedValue({ approved: true }),
     cancelPlan: vi.fn().mockResolvedValue({ cancelled: true }),
+    listFactories: vi.fn().mockResolvedValue([]),
+    getFactory: vi.fn().mockResolvedValue(null),
+    startFactory: vi.fn().mockResolvedValue({ ok: true, run: { runId: 'f1' } }),
+    factoryAction: vi.fn().mockResolvedValue({ ok: false, error: 'not now' }),
     startOrder: vi.fn().mockResolvedValue({ started: true, runId: 'run-1' }),
     getOrder: vi.fn().mockResolvedValue(null),
     listOrders: vi.fn().mockResolvedValue([]),

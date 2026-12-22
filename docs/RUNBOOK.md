@@ -227,6 +227,43 @@ question that's open when the orchestrator restarts loses its in-memory wait —
 `needs input`; click **Cancel plan** then **Plan** again to restart, or use **pause** mode (which
 resumes from the agent's session).
 
+## Factory (a specification to verified code)
+
+Two ways to run it; both need the claude-sdk backend and a registered project.
+
+| Command                                                        | Use                                                        |
+| -------------------------------------------------------------- | ---------------------------------------------------------- |
+| `symphony factory run <spec.md> [--auto-approve]`              | One-shot: hosts this project, exits when done (0 = passed) |
+| `symphony factory start <spec.md>`                             | Hands the spec to a running `symphony --port 4500`         |
+| `symphony factory status\|approve\|pause\|resume\|cancel [id]` | Steers a run in that process (default: the newest)         |
+
+One run at a time per project. `factory run` also works on this project's other active tickets while
+it is up.
+
+**What you decide.** The plan lists tickets, acceptance criteria, the assumptions the planner made
+where the spec was silent, and anything it left out. Check the assumptions: a wrong one is cheapest
+to fix here. To change the plan, discard the run, edit the spec and start again.
+
+**When it stops for you.**
+
+| Status / message          | Meaning                                                   | What to do                                            |
+| ------------------------- | --------------------------------------------------------- | ----------------------------------------------------- |
+| `… is blocked: …`         | A ticket asked a question or kept being rejected          | Comment on the ticket, then release it from the board |
+| `… is not merged: …`      | An accepted ticket conflicts with the base branch         | Merge its (preserved) branch by hand                  |
+| `… waits for your accept` | `factory.auto_accept: false`                              | Accept it on the board                                |
+| `paused`                  | You paused it, or `max_total_cost_usd` was reached        | Raise the limit if needed, then **Resume**            |
+| `needs attention`         | The audit still found gaps after `max_audit_rounds`       | Read the audit; **Resume** allows more rounds         |
+| `failed`                  | An agent failed repeatedly (login, network, invalid plan) | Fix the cause shown, then **Resume**                  |
+
+**Where things are.** The run and a copy of the spec: `<data_root>/projects/<key>/factory/<run-id>/`.
+Agent logs: `<logs_root>/factory/<run-id>/`. The result: branch `<branch_prefix>factory-<id>` in your
+repository (worktree mode, local repo), or your current branch (`single_dir`).
+
+**Trust.** The spec steers agents that run commands on this machine with your permissions; use specs
+you trust. `agent.sandbox` passes Claude Code's own sandbox settings through.
+
+As root (containers), Claude Code refuses `bypassPermissions` unless `IS_SANDBOX=1` is set.
+
 ## Troubleshooting / known gotchas
 
 | Symptom                            | Likely cause                                           | Fix                                                                                                                                                                                   |

@@ -711,6 +711,26 @@ describe('Orchestrator', () => {
     expect(wm.cleaned).toContain('4');
   });
 
+  it('lets an agent that parked its own ticket finish, but not forever', async () => {
+    const backend = new GatedBackend();
+    const { orchestrator, tracker } = setup({
+      issues: [makeIssue({ id: 'p', state: 'Todo' })],
+      backend,
+    });
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    tracker.setState('p', orchestrator.currentConfig().tracker.review_state);
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(backend.running).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(61_000);
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(backend.running).toBe(0);
+    expect(orchestrator.snapshot().counts.running).toBe(0);
+  });
+
   it('kills a stalled worker and schedules a retry', async () => {
     const backend = new GatedBackend();
     const { orchestrator } = setup({
