@@ -1,4 +1,8 @@
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { pipelineAgents } from '../pipeline/agents.js';
+import { loadWorkflowFile } from '../workflow/loader.js';
+import { parseConfig, type SymphonyConfig } from './resolve.js';
 import { configSchema } from './schema.js';
 
 describe('config schema — agent/tracker prompt knobs', () => {
@@ -70,5 +74,20 @@ describe('config schema — agent/tracker prompt knobs', () => {
     expect(c.agent.profiles.complex.effort).toBe('xhigh'); // other profiles keep defaults
     expect(() => configSchema.parse({ agent: { profiles: { simple: { nope: true } } } })).toThrow();
     expect(() => configSchema.parse({ agent: { default_profile: 'huge' } })).toThrow();
+  });
+});
+
+describe('WORKFLOW.md.example', () => {
+  it('is accepted as it is, and its values are the defaults it says they are', async () => {
+    const file = fileURLToPath(new URL('../../../../WORKFLOW.md.example', import.meta.url));
+    const { frontMatter } = await loadWorkflowFile(file);
+    const example = parseConfig(frontMatter);
+    const defaults = configSchema.parse({});
+    expect({ ...example.pipeline, agents: {} }).toEqual(defaults.pipeline);
+    expect(example.factory).toEqual(defaults.factory);
+    const roster = (c: typeof example) =>
+      pipelineAgents({ pipeline: c.pipeline } as SymphonyConfig).map((a) => [a.id, a.enabled]);
+    expect(roster(example)).toEqual(roster(defaults));
+    expect(Object.keys(example.pipeline.agents).length).toBeGreaterThan(5);
   });
 });

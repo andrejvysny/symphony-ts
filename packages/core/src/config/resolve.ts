@@ -42,11 +42,13 @@ function resolveEnvMap(env: Record<string, string>): Record<string, string> {
 /**
  * Pre-parse normalization: lets legacy Elixir WORKFLOW.md files (which use a
  * `codex:` block and no `agent:` block) keep working by mapping codex timeouts
- * onto the agent block. Mutates a shallow copy of the raw YAML object.
+ * onto the agent block. A block whose lines are all commented out parses as null; it means "unset".
  */
 export function normalizeRawConfig(raw: unknown): unknown {
   if (typeof raw !== 'object' || raw === null) return raw;
-  const obj = { ...(raw as Record<string, unknown>) };
+  const obj = Object.fromEntries(
+    Object.entries(raw as Record<string, unknown>).filter(([, v]) => v !== null),
+  );
   const codex = obj['codex'];
   if (obj['agent'] === undefined && typeof codex === 'object' && codex !== null) {
     const c = codex as Record<string, unknown>;
