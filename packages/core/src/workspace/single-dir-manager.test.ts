@@ -1,5 +1,5 @@
 import { execa } from 'execa';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -77,7 +77,7 @@ describe('SingleDirWorkspaceManager (real git)', () => {
     );
   }, 30_000);
 
-  it('provisions a git repo for a missing/plain folder (import a folder as a project)', async () => {
+  it('provisions a git repo for a missing folder', async () => {
     const fresh = path.join(tmp, 'imported'); // does not exist yet
     const wm = new SingleDirWorkspaceManager(wsConfig(fresh), hooks);
     await wm.init();
@@ -86,4 +86,24 @@ describe('SingleDirWorkspaceManager (real git)', () => {
     const log = await execa('git', ['-C', fresh, 'log', '--oneline'], { reject: false });
     expect(log.stdout).toContain('Initial commit');
   }, 30_000);
+
+  it.each([
+    ['is not a git repository', false],
+    ['has no commits yet', true],
+  ])(
+    'refuses a folder with files that %s, and commits nothing',
+    async (reason, init) => {
+      const dir = path.join(tmp, 'full');
+      await mkdir(dir);
+      if (init) await execa('git', ['init', '-b', 'main'], { cwd: dir });
+      await writeFile(path.join(dir, '.env'), 'TOKEN=x\n');
+      const wm = new SingleDirWorkspaceManager(wsConfig(dir), hooks);
+      await expect(wm.init()).rejects.toThrow(reason);
+      const git = (args: string[]) => execa('git', args, { cwd: dir, reject: false });
+      expect((await git(['rev-parse', '--verify', 'HEAD'])).exitCode).not.toBe(0);
+      if (init) expect((await git(['ls-files'])).stdout).toBe('');
+      else expect(await readdir(dir)).toEqual(['.env']);
+    },
+    30_000,
+  );
 });

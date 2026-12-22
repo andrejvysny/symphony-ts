@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readdir } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import type { NormalizedIssue } from '@symphony/shared';
 import { ConfigError } from '@symphony/shared';
@@ -21,43 +21,52 @@ async function runGit(args: string[], cwd: string): Promise<string> {
   return stdout;
 }
 
+/** Files the OS leaves behind; a folder with nothing else counts as empty. */
+const OS_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
+
 /**
- * Ensure `repo` is a usable git repository on a born branch, creating the folder + `git init` +
- * an initial commit when needed — so importing or switching to ANY folder "just works" in single_dir
- * mode. Existing repositories (and their commits) are left untouched. Returns the repo toplevel path.
+ * Ensure `repo` is a git repository with at least one commit. A missing or empty folder is set up
+ * here. A folder that already has files is refused: committing them is the operator's decision, since
+ * they may include secrets, nested repositories or more data than git can take. Existing repositories
+ * are left untouched. Returns the repo toplevel path.
  */
 export async function ensureGitRepo(repo: string): Promise<string> {
   await mkdir(repo, { recursive: true });
-  let top: string | undefined;
-  try {
-    top = (await runGit(['rev-parse', '--show-toplevel'], repo)).trim();
-  } catch {
-    top = undefined;
-  }
-  if (!top) {
-    await runGit(['init', '-b', 'main'], repo);
-    top = (await runGit(['rev-parse', '--show-toplevel'], repo)).trim();
-  }
-  const born = await runGit(['rev-parse', '--verify', '--quiet', 'HEAD'], top)
-    .then(() => true)
-    .catch(() => false);
-  if (!born) {
-    // Born the branch with the folder's current contents (or an empty commit) so the agent has a base.
-    await runGit(['add', '-A'], top).catch(() => undefined);
-    await runGit(
-      [
-        '-c',
-        'user.name=Symphony',
-        '-c',
-        'user.email=symphony@local',
-        'commit',
-        '--allow-empty',
-        '-m',
-        'Initial commit',
-      ],
-      top,
+  const toplevel = async (): Promise<string> =>
+    (await runGit(['rev-parse', '--show-toplevel'], repo)).trim();
+  let top = await toplevel().catch(() => undefined);
+  const born =
+    top !== undefined &&
+    (await runGit(['rev-parse', '--verify', '--quiet', 'HEAD'], top).then(
+      () => true,
+      () => false,
+    ));
+  if (top !== undefined && born) return top;
+
+  const files = (await readdir(top ?? repo)).filter((f) => f !== '.git' && !OS_FILES.has(f));
+  if (files.length > 0)
+    throw new ConfigError(
+      `${top ?? repo} ${top === undefined ? 'is not a git repository' : 'has no commits yet'} and already contains files. ` +
+        `Symphony does not commit them for you: ${top === undefined ? 'run `git init`, ' : ''}list what must stay out in .gitignore, commit the rest, then open the project again.`,
     );
+  if (top === undefined) {
+    await runGit(['init', '-b', 'main'], repo);
+    top = await toplevel();
   }
+  // Agents need a commit to build on.
+  await runGit(
+    [
+      '-c',
+      'user.name=Symphony',
+      '-c',
+      'user.email=symphony@local',
+      'commit',
+      '--allow-empty',
+      '-m',
+      'Initial commit',
+    ],
+    top,
+  );
   return top;
 }
 
@@ -80,8 +89,6 @@ export class SingleDirWorkspaceManager implements IWorkspaceManager {
   async init(): Promise<void> {
     const repo = this.workspace.repo;
     if (!repo) throw new ConfigError('workspace.repo is required');
-    // Provision the repo if needed (create + git init + initial commit) so switching to / importing
-    // any folder works without manual setup.
     this.repoDir = await ensureGitRepo(repo);
   }
 
