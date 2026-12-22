@@ -35,6 +35,48 @@ applies config changes to ALREADY-open projects.
 
 To hack on Symphony itself instead, build from source — see [Develop](#develop) below.
 
+## The pipeline: every ticket is checked by agents that did not write it
+
+![The board with the live pipeline](./docs/images/board.png)
+
+```
+backlog ─► you assign ─► implementer ─► check command ─► reviewers, in parallel ─► merge ─► release steps
+                             ▲               │ fails          │ reject                         │ fail
+                             └── findings ───┴────────────────┘              incident agent ◄──┘
+                                 (at most 3 times, then it waits for you)       files a backlog ticket
+```
+
+Press **Assign to agent** on a backlog card (or drop it on Todo). The diagram above the board shows
+where every ticket is and who is at work; click an agent to watch it think, use tools and decide.
+
+Switch each agent on or off in the diagram or the **Agents** tab, per project, while tickets are
+moving:
+
+| When         | Agent             | Default | What it does                                                          |
+| ------------ | ----------------- | ------- | --------------------------------------------------------------------- |
+| Build        | Implementer       | always  | Writes the code and tests, fixes what the others find                 |
+| Build        | Merge conflicts   | on      | Resolves conflicts with work merged meanwhile                         |
+| Before merge | Acceptance        | on      | Runs the software, checks every acceptance criterion against evidence |
+| Before merge | Code review       | on      | Bugs, weakened tests, code that will be hard to maintain              |
+| Before merge | Security          | off     | Vulnerabilities, leaked secrets, risky dependencies                   |
+| Before merge | QA                | off     | Uses the running application (needs a preview command)                |
+| Before merge | Compliance        | off     | The repository's own rules                                            |
+| Before merge | Accessibility     | off     | WCAG 2.2 AA for changed interfaces                                    |
+| Before merge | _your own_        |         | A name and instructions are enough: **Add a reviewer**                |
+| After merge  | Post-merge review | off     | Whether the merged changes still work together                        |
+| After merge  | Incident          | on      | Diagnoses a failed check, deploy or smoke test, files a ticket        |
+| After merge  | Release notes     | off     | A short user-facing note per change                                   |
+
+- Set a **check command** (for example `pnpm build && pnpm test`). Symphony runs it itself; no agent
+  can skip it or misreport it.
+- A ticket that passes waits for your **Accept**, unless you turn on **Merge automatically**.
+- Every reviewer costs tokens on every attempt. The Agents tab shows the cost per merged ticket and
+  which reviewer sends work back. **Budget per ticket** stops one that runs away.
+- Nothing is pushed or deployed unless you give a deploy command.
+
+It needs the `claude-sdk` backend. Settings: `pipeline:` in
+[`WORKFLOW.md.example`](./WORKFLOW.md.example); operation: [`docs/RUNBOOK.md`](./docs/RUNBOOK.md).
+
 ## Factory: a specification in, verified code out
 
 ```bash
@@ -48,7 +90,7 @@ spec.md ─► planner ─► plan (you approve) ─► tickets with dependencie
                                                │
                  ┌─────────────────────────────┘
                  ▼
-          implementer ─► verify_command ─► verifier (a separate agent) ─► merge ─► next tickets
+          implementer ─► the pipeline: check command, reviewers ─► merge ─► next tickets
                  ▲             │ fails            │ rejects
                  └── findings ─┴──────────────────┘
                                                all merged
@@ -58,8 +100,8 @@ spec.md ─► planner ─► plan (you approve) ─► tickets with dependencie
 
 - Tickets with no dependency between them are built in parallel in `workspace.mode: worktree`, and
   one at a time in `single_dir`.
-- The agent that wrote the code never decides whether it is right. Set `factory.verify_command`
-  (for example `pnpm build && pnpm test`): Symphony runs it itself and merges nothing it rejects.
+- Each ticket goes through the pipeline above, with the agents you switched on. Keep **Acceptance**
+  on and set a check command: together they are what "verified" means.
 - In worktree mode the result arrives in your repository as a new branch. Your checkout is not
   touched and nothing is pushed.
 - A run survives restarts and waits out Claude usage limits. When it cannot continue on its own, it
