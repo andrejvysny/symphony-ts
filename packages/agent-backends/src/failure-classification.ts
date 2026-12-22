@@ -52,7 +52,7 @@ const RE_AUTH =
 const RE_PROMPT_TOO_LARGE =
   /\b(context window|prompt too large|maximum context(?: length)?|too many tokens|input.*too large|exceeds.*context|reduce the length of)\b/i;
 const RE_HARD_QUOTA =
-  /\b(usage limit|session limit|limit reached|quota|billing.*limit|insufficient (?:quota|credit|funds|balance)|exceeded your current quota)\b/i;
+  /\b(usage limit|session limit|weekly limit|hit your limit|limit reached|quota|billing.*limit|insufficient (?:quota|credit|funds|balance)|exceeded your current quota)\b/i;
 const RE_RATE_LIMIT = /\b(rate[ _-]?limit|429|too many requests|overloaded_error)\b/i;
 const RE_UPSTREAM =
   /\b(5\d\d|bad gateway|gateway timeout|service unavailable|internal server error|overloaded|stream disconnected|connection reset|econnreset|etimedout|socket hang ?up|broken pipe|tls|network error|upstream)\b/i;
