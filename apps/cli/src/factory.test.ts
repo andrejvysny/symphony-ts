@@ -28,15 +28,13 @@ function port(states: Array<Partial<FactoryRun>>, existing: FactoryRun[] = []) {
   const ok = async () => ({ ok: true as const, run: run({}) });
   return {
     runsForDisplay: vi.fn(async () => existing),
-    detail: vi.fn(
-      async (): Promise<FactoryDetail> => ({
-        run: run(states[Math.min(i++, states.length - 1)]!),
-        tickets: [],
-        stages: [],
-        costUsd: 1,
-        stuck: states[Math.min(i, states.length) - 1]!.attention !== undefined,
-      }),
-    ),
+    detail: vi.fn(async (): Promise<FactoryDetail> => ({
+      run: run(states[Math.min(i++, states.length - 1)]!),
+      tickets: [],
+      stages: [],
+      costUsd: 1,
+      stuck: states[Math.min(i, states.length) - 1]!.attention !== undefined,
+    })),
     start: vi.fn(ok),
     approve: vi.fn(ok),
     resume: vi.fn(ok),

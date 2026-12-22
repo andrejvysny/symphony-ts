@@ -27,11 +27,7 @@ import { createSlotBudget, type SlotBudget, type SlotPoolStats } from './slot-po
 export class ProjectHostError extends Error {
   constructor(
     readonly code:
-      | 'not_registered'
-      | 'repo_conflict'
-      | 'key_conflict'
-      | 'project_open'
-      | 'project_not_open',
+      'not_registered' | 'repo_conflict' | 'key_conflict' | 'project_open' | 'project_not_open',
     message: string,
   ) {
     super(message);

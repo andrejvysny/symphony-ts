@@ -2,20 +2,11 @@ import type { ErrorCategory } from '@symphony/shared';
 
 /** Terminal status of a single backend run (one turn), normalized across agents. */
 export type AgentRunStatus =
-  | 'success'
-  | 'error_max_turns'
-  | 'error_execution'
-  | 'error_budget'
-  | 'blocked';
+  'success' | 'error_max_turns' | 'error_execution' | 'error_budget' | 'blocked';
 
 /** `auto` = Claude Code's classifier vets each action (the safer unattended alternative to bypass). */
 export type PermissionMode =
-  | 'default'
-  | 'acceptEdits'
-  | 'bypassPermissions'
-  | 'plan'
-  | 'dontAsk'
-  | 'auto';
+  'default' | 'acceptEdits' | 'bypassPermissions' | 'plan' | 'dontAsk' | 'auto';
 
 /** Claude settings layers a run may inherit. `user` = host-global ~/.claude (non-hermetic). */
 export type SettingSource = 'user' | 'project' | 'local';
