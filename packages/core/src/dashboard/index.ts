@@ -37,6 +37,7 @@ export type {
   ActivityDTO,
   BoardData,
   BoardIssueDTO,
+  BoardPipelineDTO,
   BoardStateDTO,
   CreateProjectInput,
   CreateTicketFile,

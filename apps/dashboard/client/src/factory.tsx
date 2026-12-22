@@ -1,8 +1,11 @@
 /** Factory tab: hand over a specification, approve the plan, watch it become verified code. */
 
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useAgentLog } from './agent-log.js';
 import { useProjectApi } from './api-context.js';
-import type { FactoryAction, FactoryDetailDTO, FactoryRunDTO } from './api.js';
+import type { FactoryAction, FactoryDetailDTO, FactoryRunDTO, PipelineOverview } from './api.js';
+import { stepName } from './pipeline-model.js';
+import { LiveDot } from './util.js';
 
 const ACTIVE: ReadonlyArray<FactoryRunDTO['status']> = [
   'planning',
@@ -11,9 +14,10 @@ const ACTIVE: ReadonlyArray<FactoryRunDTO['status']> = [
   'running',
   'auditing',
 ];
-const STAGE_LABEL = { plan: 'Planner', verify: 'Verifier', audit: 'Auditor' } as const;
 
 export function FactoryView(props: {
+  overview: PipelineOverview | null;
+  onOpenAgent: (key: string) => void;
   onOpenTicket: (issueId: string) => void;
   onChanged: () => void;
 }) {
@@ -119,6 +123,8 @@ export function FactoryView(props: {
           detail={detail}
           busy={busy}
           onAction={(action) => void act(() => api.factoryAction(run.runId, action))}
+          overview={props.overview}
+          onOpenAgent={props.onOpenAgent}
           onOpenTicket={props.onOpenTicket}
         />
       )}
@@ -190,6 +196,8 @@ function RunView(props: {
   detail: FactoryDetailDTO;
   busy: boolean;
   onAction: (action: FactoryAction) => void;
+  overview: PipelineOverview | null;
+  onOpenAgent: (key: string) => void;
   onOpenTicket: (issueId: string) => void;
 }) {
   const { run, tickets, stages, costUsd } = props.detail;
@@ -230,15 +238,21 @@ function RunView(props: {
         </div>
       )}
 
-      {stages.map((s) => (
-        <StageLog
-          key={s.key}
-          stage={s.key}
-          label={`${STAGE_LABEL[s.kind]}${
-            s.issueId ? ` · ${tickets.find((t) => t.id === s.issueId)?.identifier ?? ''}` : ''
-          }`}
-        />
-      ))}
+      <RunSteps detail={props.detail} />
+
+      {stages.length > 0 && (
+        <div class="working">
+          {stages.map((s) => (
+            <StageCard
+              key={s.key}
+              stage={s.key}
+              name={stepName(s.step, props.overview?.agents ?? [])}
+              subject={s.issueId ? s.identifier : run.specName}
+              onOpen={() => props.onOpenAgent(s.key)}
+            />
+          ))}
+        </div>
+      )}
 
       {tickets.length > 0 && (
         <ul class="seq-list" data-test="factory-tickets">
@@ -249,7 +263,10 @@ function RunView(props: {
                 <span class="seq-ttl">{t.title}</span>
                 <span class="fac-gap" />
                 {t.reworkRounds > 0 && <span class="seq-count">{t.reworkRounds}× reworked</span>}
-                <span class={t.held ? 'pill amber' : 'pill'} title={t.held ?? undefined}>
+                <span
+                  class={`pill ${t.held ? 'blocked' : t.verified ? 'running' : 'paused'}`}
+                  title={t.held ?? undefined}
+                >
                   {t.held ? 'held' : t.verified ? 'verified' : t.state}
                 </span>
               </button>
@@ -323,37 +340,59 @@ function RunView(props: {
   );
 }
 
-/** Live output of one planner / verifier / auditor session. */
-function StageLog(props: { stage: string; label: string }) {
-  const api = useProjectApi();
-  const [lines, setLines] = useState<string[]>([]);
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    setLines([]);
-    const es = api.factoryLogStream(props.stage);
-    es.onmessage = (m) => {
-      try {
-        const ev = JSON.parse(m.data) as { type: string; text?: string; toolName?: string };
-        const text =
-          ev.type === 'text_delta' ? ev.text : ev.type === 'tool_use' ? `\n· ${ev.toolName}\n` : '';
-        if (text) setLines((l) => [...l.slice(-199), text]);
-      } catch {
-        /* ignore malformed frame */
-      }
-    };
-    return () => es.close();
-  }, [props.stage, api]);
-  useEffect(() => {
-    if (box.current) box.current.scrollTop = box.current.scrollHeight;
-  }, [lines]);
+const RUN_STEPS: Array<{ name: string; at: ReadonlyArray<FactoryRunDTO['status']> }> = [
+  { name: 'Plan', at: ['planning'] },
+  { name: 'Your approval', at: ['awaiting_approval'] },
+  { name: 'Build', at: ['materializing', 'running'] },
+  { name: 'Audit', at: ['auditing'] },
+  { name: 'Delivered', at: ['completed'] },
+];
+
+/** Where the run stands between the specification and the delivered code. */
+function RunSteps(props: { detail: FactoryDetailDTO }) {
+  const { run, tickets } = props.detail;
+  // A run that stopped shows how far it came: audited, built, or only planned.
+  const at = RUN_STEPS.findIndex((s) => s.at.includes(run.status));
+  const reached =
+    at >= 0 ? at : run.audits.length > 0 ? 3 : tickets.length > 0 ? 2 : run.plan ? 1 : 0;
+  const verified = tickets.filter((t) => t.verified).length;
   return (
-    <div class="seq-panel">
-      <div class="seq-panel-h">{props.label} is working</div>
-      {lines.length > 0 && (
-        <div class="seq-log" ref={box}>
-          {lines.join('')}
-        </div>
-      )}
-    </div>
+    <ol class="run-steps" data-test="run-steps">
+      {RUN_STEPS.map((s, n) => {
+        const done = n < reached || run.status === 'completed';
+        const now = n === at && !done;
+        return (
+          <li key={s.name} class={done ? 'done' : now ? 'now' : ''} aria-current={now || undefined}>
+            <span class="mark">{done ? '✓' : now && !run.paused ? <LiveDot /> : n + 1}</span>
+            <span>
+              {s.name}
+              {s.name === 'Build' && tickets.length > 0 && (
+                <small>
+                  {verified} of {tickets.length} verified
+                </small>
+              )}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/** One of the run's agents at work, with the last thing it said or did. */
+function StageCard(props: { stage: string; name: string; subject: string; onOpen: () => void }) {
+  const log = useAgentLog(props.stage);
+  const last = log.lines.at(-1);
+  return (
+    <button class="working-card" onClick={props.onOpen}>
+      <span class="top">
+        <LiveDot />
+        <b>{props.name}</b>
+        <span class="card-id">{props.subject}</span>
+      </span>
+      <span class="act">
+        {last ? `${last.text.trim().slice(-160)} ${last.detail ?? ''}` : 'Starting…'}
+      </span>
+    </button>
   );
 }

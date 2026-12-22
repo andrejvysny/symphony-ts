@@ -1,16 +1,20 @@
-import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   hostApi,
   projectApi,
   type BoardIssueDTO,
   type ClaudeUsageLimits,
+  type PipelinePatch,
   type ProjectDTO,
 } from './api.js';
 import { ProjectApiProvider } from './api-context.js';
 import { ActivityBadge } from './activity-badge.js';
 import { Board, type Live } from './board.js';
-import { AgentDrawer, AgentsView } from './agents.js';
+import { AgentDrawer } from './agent-drawer.js';
+import { AgentsView } from './agents.js';
 import { CreateTicketModal, TicketModal } from './modals.js';
+import { PipelineView } from './pipeline.js';
+import { placeAll } from './pipeline-model.js';
 import { PlanModal } from './plan.js';
 import { FactoryView } from './factory.js';
 import { SequenceView } from './sequence.js';
@@ -21,23 +25,30 @@ import { DevServerControls } from './devserver.js';
 import { SettingsModal } from './settings.js';
 import { UsageGauge } from './usage-gauge.js';
 import { useDashboard } from './use-dashboard.js';
-import { LiveDot, ThemeToggle } from './util.js';
+import { ThemeToggle } from './util.js';
+
+type Tab = 'board' | 'agents' | 'factory' | 'sequence';
 
 export function App() {
   const d = useDashboard();
   const [now, setNow] = useState(() => Date.now());
-  const [tab, setTab] = useState<'board' | 'agents' | 'sequence' | 'factory'>('board');
+  const [tab, setTab] = useState<Tab>('board');
   const [usage, setUsage] = useState<ClaudeUsageLimits | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [createStateId, setCreateStateId] = useState<string | null>(null);
-  const [openIssue, setOpenIssue] = useState<BoardIssueDTO | null>(null);
+  const [opened, setOpenIssue] = useState<BoardIssueDTO | null>(null);
   const [planIssue, setPlanIssue] = useState<BoardIssueDTO | null>(null);
-  const [agentIssueId, setAgentIssueId] = useState<string | null>(null);
+  /** What the agent drawer follows: a ticket id (implementer) or a stage key (reviewer, …). */
+  const [agentKey, setAgentKey] = useState<string | null>(null);
+  /** Agent to open in the roster; '' for the pipeline settings. */
+  const [rosterFocus, setRosterFocus] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const [onlyYou, setOnlyYou] = useState(false);
+  const [hoverId, setHoverId] = useState<string | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showNewProject, setShowNewProject] = useState(false);
   const [showManageProjects, setShowManageProjects] = useState(false);
-  // When set, the manage-projects modal opens straight into this project's dev-server editor.
-  const [manageDevEditId, setManageDevEditId] = useState<string | null>(null);
 
   const { selectedId, view, activity, projects, hostCaps, settings, revalidate } = d;
   const api = useMemo(() => (selectedId ? projectApi(selectedId) : null), [selectedId]);
@@ -54,7 +65,10 @@ export function App() {
   useEffect(() => {
     setOpenIssue(null);
     setPlanIssue(null);
-    setAgentIssueId(null);
+    setAgentKey(null);
+    setQuery('');
+    setOnlyYou(false);
+    setHoverId(null);
     setShowCreate(false);
     setCreateStateId(null);
   }, [selectedId]);
@@ -106,34 +120,54 @@ export function App() {
     return m;
   }, [board]);
 
+  const pipeline = view?.pipeline ?? null;
+  const placed = useMemo(
+    () => (board && meta ? placeAll(board, pipeline, meta) : new Map()),
+    [board, pipeline, meta],
+  );
+  // The open ticket follows the board; one that vanished from it stays as it was.
+  const openIssue = opened ? (issuesById.get(opened.id) ?? opened) : null;
+
   const live: Live = useMemo(
     () => ({
       sessions: sessionsById,
       blocked: new Map((snap?.blocked ?? []).map((b) => [b.issue_id, b])),
       retry: new Map((snap?.retrying ?? []).map((r) => [r.issue_id, r])),
       meta,
+      pipeline,
+      placed,
       now,
     }),
-    [sessionsById, snap, meta, now],
+    [sessionsById, snap, meta, pipeline, placed, now],
   );
 
-  const move = async (issueId: string, stateId: string) => {
-    if (!api) return;
+  const states = board?.states ?? [];
+  /** Run one action on the board, then show its result (or why it failed). */
+  const act = async (fn: () => Promise<unknown>) => {
+    d.setError(null);
     try {
-      await api.moveIssue(issueId, stateId);
+      await fn();
       refresh();
     } catch (e) {
       d.setError((e as Error).message);
     }
   };
-  const unblock = async (issueId: string) => {
+  const move = (issueId: string, stateId: string) => {
     if (!api) return;
-    try {
-      await api.unblock(issueId);
-      refresh();
-    } catch (e) {
-      d.setError((e as Error).message);
-    }
+    void act(async () => {
+      await api.moveIssue(issueId, stateId);
+      // Moved to where agents take work from: let one start now instead of at the next poll.
+      if (stateId === states.find((s) => s.name === meta?.active_states[0])?.id)
+        await api.refresh();
+    });
+  };
+  const moveTo = (issue: BoardIssueDTO, target: (typeof states)[number] | undefined) => {
+    if (target) move(issue.id, target.id);
+  };
+  const patchPipeline = (patch: PipelinePatch) => void act(() => d.patchPipeline(patch));
+  const configure = (agentId: string | null) => {
+    setRosterFocus(agentId ?? '');
+    setTab('agents');
   };
 
   const onProjectCreated = (p: ProjectDTO) => {
@@ -142,29 +176,71 @@ export function App() {
     d.setSelectedId(p.project_id);
   };
 
-  const states = board?.states ?? [];
-  // Count only the states the board actually shows (lanes = backlog+active+review, plus Done rail).
-  const visibleStateCount = meta
-    ? states.filter((s) => {
-        const lanes = new Set(
-          [meta.backlog_state, ...meta.active_states, meta.review_state].filter(Boolean),
-        );
-        return lanes.has(s.name) || s.type === 'completed';
-      }).length
-    : states.length;
-  const pollMs = meta?.poll_interval_ms ?? settings?.polling.interval_ms ?? null;
-  const backend = meta?.backend ?? settings?.agent.backend ?? null;
-
-  // The capacity gauge is HOST-wide now: the shared slot budget across every open project.
-  const running = activity?.global.running ?? 0;
-  const maxAgents = activity?.global.max_concurrent_agents ?? 0;
-  const slotsFree = activity?.global.slots_free ?? 0;
-  const bars = Math.min(Math.max(maxAgents, running, 1), 8);
-
   const selectedRow = projects.find((p) => p.project_id === selectedId) ?? null;
   const activeTab =
     (tab === 'sequence' && !caps?.order) || (tab === 'factory' && !caps?.factory) ? 'board' : tab;
   const ready = view?.status === 'ready' || (view?.status === 'error' && board !== null);
+  const needsYou = [...placed.values()].filter((p) => p.at.state === 'you').length;
+  const tabs: Array<{ id: Tab; name: string; title: string }> = [
+    { id: 'board', name: 'Board', title: 'Tickets and the pipeline (1)' },
+    { id: 'agents', name: 'Agents', title: 'Who works, and who reviews (2)' },
+    ...(caps?.factory
+      ? [{ id: 'factory' as const, name: 'Factory', title: 'Build a whole specification (3)' }]
+      : []),
+    ...(caps?.order
+      ? [{ id: 'sequence' as const, name: 'Sequence', title: 'Order the backlog (4)' }]
+      : []),
+  ];
+
+  // Keyboard: Esc closes the topmost layer; single keys work while nothing is being typed. A layout
+  // effect, so that a quick second key already sees what the first one changed.
+  useLayoutEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (showSettings) setShowSettings(false);
+        else if (showCreate) setShowCreate(false);
+        else if (planIssue) setPlanIssue(null);
+        else if (openIssue) setOpenIssue(null);
+        else if (agentKey) setAgentKey(null);
+        else if (query) setQuery('');
+        else return;
+        e.preventDefault();
+        return;
+      }
+      const el = e.target as HTMLElement | null;
+      if (
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        el?.closest('input,textarea,select,[contenteditable]')
+      )
+        return;
+      if (
+        showSettings ||
+        showCreate ||
+        planIssue ||
+        openIssue ||
+        showNewProject ||
+        showManageProjects
+      )
+        return;
+      if (!ready) return;
+      const nth = tabs[Number(e.key) - 1];
+      if (nth) setTab(nth.id);
+      else if (e.key === 'n') {
+        setCreateStateId(null);
+        setShowCreate(true);
+      } else if (e.key === '/') {
+        setTab('board');
+        setTimeout(() => searchRef.current?.focus());
+      } else if (e.key === 'p')
+        document.querySelector<HTMLElement>('[data-test="pipeline-toggle"]')?.click();
+      else return;
+      e.preventDefault();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  });
 
   return (
     <ProjectApiProvider api={api}>
@@ -193,29 +269,8 @@ export function App() {
                 />
               </>
             )}
-            <span class="sep" />
-            <span class="topmeta">
-              {board ? `${visibleStateCount} states` : `${projects.length} projects`}
-              {pollMs !== null ? ` · poll ${Math.round(pollMs / 1000)}s` : ''}
-              {backend ? ` · ${backend}` : ''}
-            </span>
           </div>
           <div class="right">
-            <div class="gauge" data-test="capacity">
-              {running > 0 ? <LiveDot /> : <span class="swatch" style="background:var(--faint)" />}
-              <span class="val">
-                {running}
-                <span> / {maxAgents || '—'}</span>
-              </span>
-              <span class="cap" title={`${slotsFree} slot(s) free`}>
-                running · {slotsFree} free
-              </span>
-              <span class="bars">
-                {Array.from({ length: bars }, (_, k) => (
-                  <i key={k} class={k < running ? 'on' : ''} />
-                ))}
-              </span>
-            </div>
             <ActivityBadge
               activity={activity}
               projects={projects}
@@ -227,62 +282,6 @@ export function App() {
               now={now}
               {...(accountLabel ? { account: accountLabel } : {})}
             />
-            <div class="tabs">
-              <button class={activeTab === 'board' ? 'on' : ''} onClick={() => setTab('board')}>
-                Board
-              </button>
-              <button
-                class={activeTab === 'agents' ? 'on' : ''}
-                data-test="tab-agents"
-                onClick={() => setTab('agents')}
-              >
-                Agents
-              </button>
-              {caps?.factory && (
-                <button
-                  class={activeTab === 'factory' ? 'on' : ''}
-                  data-test="tab-factory"
-                  onClick={() => setTab('factory')}
-                >
-                  Factory
-                </button>
-              )}
-              {caps?.order && (
-                <button
-                  class={activeTab === 'sequence' ? 'on' : ''}
-                  data-test="tab-sequence"
-                  onClick={() => setTab('sequence')}
-                >
-                  Sequence
-                </button>
-              )}
-            </div>
-            {ready && caps?.dev_server && <DevServerControls />}
-            {ready && hostCaps?.projects && !caps?.dev_server && selectedId && (
-              <button
-                class="btn ghost sm"
-                data-test="dev-server-setup"
-                title="Configure a local dev server to Start/Stop from here"
-                onClick={() => {
-                  setManageDevEditId(selectedId);
-                  setShowManageProjects(true);
-                }}
-              >
-                + Dev server
-              </button>
-            )}
-            {ready && (
-              <button
-                class="btn primary"
-                data-test="new-ticket"
-                onClick={() => {
-                  setCreateStateId(null);
-                  setShowCreate(true);
-                }}
-              >
-                + New ticket
-              </button>
-            )}
             <ThemeToggle />
             {hostCaps?.settings && (
               <button
@@ -296,6 +295,67 @@ export function App() {
             )}
           </div>
         </header>
+
+        {ready && (
+          <nav class="viewbar" aria-label="Views">
+            <div class="tabs">
+              {tabs.map((t) => (
+                <button
+                  key={t.id}
+                  class={activeTab === t.id ? 'on' : ''}
+                  aria-current={activeTab === t.id ? 'page' : undefined}
+                  data-test={`tab-${t.id}`}
+                  title={t.title}
+                  onClick={() => {
+                    setRosterFocus(null);
+                    setTab(t.id);
+                  }}
+                >
+                  {t.name}
+                  {t.id === 'agents' && sessions.length > 0 && <i>{sessions.length}</i>}
+                </button>
+              ))}
+            </div>
+            <span class="fill" />
+            {activeTab === 'board' && (
+              <>
+                {(needsYou > 0 || onlyYou) && (
+                  <button
+                    class={`btn sm you${onlyYou ? ' on' : ''}`}
+                    aria-pressed={onlyYou}
+                    data-test="only-you"
+                    title="Show only the tickets that wait for you"
+                    onClick={() => setOnlyYou((v) => !v)}
+                  >
+                    {needsYou} need{needsYou === 1 ? 's' : ''} you
+                  </button>
+                )}
+                <input
+                  ref={searchRef}
+                  class="search"
+                  type="search"
+                  data-test="board-search"
+                  placeholder="Search tickets  /"
+                  aria-label="Search tickets"
+                  value={query}
+                  onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
+                />
+              </>
+            )}
+            {caps?.dev_server && <DevServerControls />}
+            <button
+              class="btn primary sm"
+              data-test="new-ticket"
+              title="New ticket (N)"
+              onClick={() => {
+                setCreateStateId(null);
+                setShowCreate(true);
+              }}
+            >
+              New ticket
+            </button>
+          </nav>
+        )}
 
         {d.error && <div class="err-banner">⚠ {d.error}</div>}
         {d.notice && (
@@ -377,34 +437,70 @@ export function App() {
         )}
 
         {selectedId && board && activeTab === 'board' && (
-          <Board
-            key={selectedId}
-            board={board}
-            live={live}
-            onMove={move}
-            onOpen={setOpenIssue}
-            onUnblock={unblock}
-            onOpenAgent={setAgentIssueId}
-            onAdd={(stateId) => {
-              setCreateStateId(stateId);
-              setShowCreate(true);
-            }}
-          />
+          <>
+            {pipeline && (
+              <PipelineView
+                key={`p-${selectedId}`}
+                overview={pipeline}
+                placed={placed}
+                sessions={sessionsById}
+                focusId={hoverId}
+                onFocus={setHoverId}
+                onOpenTicket={setOpenIssue}
+                onOpenAgent={setAgentKey}
+                onPatch={patchPipeline}
+                onConfigure={configure}
+              />
+            )}
+            <Board
+              key={selectedId}
+              board={board}
+              live={live}
+              query={query}
+              onlyYou={onlyYou}
+              onMove={move}
+              onOpen={setOpenIssue}
+              onUnblock={(id) => void act(async () => api?.unblock(id))}
+              onOpenAgent={setAgentKey}
+              onAssign={(i) =>
+                moveTo(
+                  i,
+                  states.find((s) => s.name === meta?.active_states[0]),
+                )
+              }
+              onAccept={(i) =>
+                moveTo(
+                  i,
+                  states.find((s) => s.type === 'completed'),
+                )
+              }
+              onHover={setHoverId}
+              onAdd={(stateId) => {
+                setCreateStateId(stateId);
+                setShowCreate(true);
+              }}
+            />
+          </>
         )}
 
         {selectedId && board && activeTab === 'agents' && (
           <AgentsView
-            key={selectedId}
+            key={`${selectedId}:${rosterFocus}`}
             sessions={sessions}
             issuesById={issuesById}
+            overview={pipeline}
+            focus={rosterFocus}
             now={now}
-            onOpen={setAgentIssueId}
+            onOpen={setAgentKey}
+            onPatch={d.patchPipeline}
           />
         )}
 
         {selectedId && board && activeTab === 'factory' && (
           <FactoryView
             key={selectedId}
+            overview={pipeline}
+            onOpenAgent={setAgentKey}
             onOpenTicket={(id) => setOpenIssue(issuesById.get(id) ?? null)}
             onChanged={refresh}
           />
@@ -417,6 +513,7 @@ export function App() {
         {showCreate && api && (
           <CreateTicketModal
             states={states}
+            meta={meta}
             preselectedStateId={createStateId}
             onClose={() => setShowCreate(false)}
             onCreated={() => {
@@ -428,16 +525,18 @@ export function App() {
 
         {openIssue && api && (
           <TicketModal
+            key={openIssue.id}
             issue={openIssue}
             states={states}
             session={sessionsById.get(openIssue.id)}
             meta={meta}
+            overview={pipeline}
+            at={placed.get(openIssue.id)?.at}
             onClose={() => setOpenIssue(null)}
             onChanged={refresh}
-            onViewRunningAgent={(id) => {
+            onOpenAgent={(key) => {
               setOpenIssue(null);
-              setTab('agents');
-              setAgentIssueId(id);
+              setAgentKey(key);
             }}
             onOpenPlan={(issue) => {
               setOpenIssue(null);
@@ -455,14 +554,20 @@ export function App() {
           />
         )}
 
-        {agentIssueId && api && (
+        {agentKey && api && (
           <AgentDrawer
-            issueId={agentIssueId}
-            session={sessionsById.get(agentIssueId)}
-            issue={issuesById.get(agentIssueId)}
+            key={agentKey}
+            sessionKey={agentKey}
+            session={sessionsById.get(agentKey)}
+            issue={issuesById.get(agentKey.split(':').at(-1)!)}
+            overview={pipeline}
             meta={meta}
             now={now}
-            onClose={() => setAgentIssueId(null)}
+            onClose={() => setAgentKey(null)}
+            onOpenTicket={(i) => {
+              setAgentKey(null);
+              setOpenIssue(i);
+            }}
             onAfterAction={refresh}
           />
         )}
@@ -480,25 +585,19 @@ export function App() {
             activity={activity}
             selectedId={selectedId}
             busyId={d.lifecycleBusy}
-            {...(manageDevEditId ? { initialDevEditId: manageDevEditId } : {})}
-            onClose={() => {
-              setShowManageProjects(false);
-              setManageDevEditId(null);
-            }}
+            onClose={() => setShowManageProjects(false)}
             onChanged={() => {
               void d.refreshProjects();
               refresh();
             }}
             onSelect={(id) => {
               setShowManageProjects(false);
-              setManageDevEditId(null);
               d.setSelectedId(id);
             }}
             onOpen={(id) => void d.openProject(id)}
             onCloseProject={(id) => void d.closeProject(id)}
             onAdd={() => {
               setShowManageProjects(false);
-              setManageDevEditId(null);
               setShowNewProject(true);
             }}
           />

@@ -227,6 +227,7 @@ export {
   type BoardData,
   type BoardStateDTO,
   type BoardIssueDTO,
+  type BoardPipelineDTO,
   type IssueStatus,
   type IssueDetailDTO,
   type IssueActivityDTO,

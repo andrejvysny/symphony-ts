@@ -72,25 +72,43 @@ export function SettingsModal(props: { onClose: () => void }) {
     }
   };
 
-  const numField = (label: string, value: number, onChange: (n: number) => void, test: string) => (
+  /** `unit` is how many stored units one shown unit is: times are stored in ms, shown in s or min. */
+  const numField = (
+    label: string,
+    value: number,
+    onChange: (n: number) => void,
+    test: string,
+    hint?: string,
+    unit = 1,
+  ) => (
     <label class="field">
       <span>{label}</span>
       <input
         type="number"
+        min="0"
+        step="any"
         data-test={test}
-        value={String(value)}
-        onInput={(e) => {
-          const n = Number((e.target as HTMLInputElement).value);
-          if (Number.isFinite(n)) onChange(n);
+        value={String(Math.round((value / unit) * 100) / 100)}
+        onChange={(e) => {
+          const raw = (e.target as HTMLInputElement).value;
+          const n = Math.round(Number(raw) * unit);
+          if (raw.trim() && Number.isFinite(n)) onChange(n);
         }}
       />
+      {hint && <small>{hint}</small>}
     </label>
   );
 
   return (
     <div class="overlay" onClick={props.onClose}>
-      <div class="modal settings" data-test="settings-modal" onClick={(e) => e.stopPropagation()}>
-        <h3>Settings</h3>
+      <div
+        class="modal settings"
+        role="dialog"
+        aria-label="Settings"
+        data-test="settings-modal"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <h3>Settings for all projects</h3>
         {err && (
           <div class="err-banner" style="border-radius:7px;margin-bottom:8px">
             {err}
@@ -116,16 +134,16 @@ export function SettingsModal(props: { onClose: () => void }) {
                 </select>
               </label>
               <label class="field">
-                <span>Model (optional)</span>
+                <span>Model</span>
                 <input
                   data-test="set-model"
-                  placeholder="default"
+                  placeholder="Claude Code default, or opus, sonnet, haiku"
                   value={form.agent.model ?? ''}
                   onInput={(e) => setAgent('model', (e.target as HTMLInputElement).value)}
                 />
               </label>
               <label class="field">
-                <span>Claude account config dir (optional)</span>
+                <span>Claude account folder</span>
                 <input
                   data-test="set-config-dir"
                   placeholder="~/.claude (default)"
@@ -133,11 +151,10 @@ export function SettingsModal(props: { onClose: () => void }) {
                   onInput={(e) => setAgent('config_dir', (e.target as HTMLInputElement).value)}
                 />
               </label>
-              <span class="muted" style="font-size:11px">
-                CLAUDE_CONFIG_DIR for every agent run — selects which local Claude
-                login/subscription is used (e.g. ~/.claude-personal). A project&apos;s own account
-                (set in the project switcher) overrides this.
-              </span>
+              <p class="hint">
+                Which Claude login agents use, such as ~/.claude-personal. A project can have its
+                own, set in the project switcher.
+              </p>
               <label class="field">
                 <span>Permission mode</span>
                 <select
@@ -156,50 +173,64 @@ export function SettingsModal(props: { onClose: () => void }) {
               </label>
               <div class="settings-row">
                 {numField(
-                  'Max concurrent agents',
+                  'Agents at once',
                   form.agent.max_concurrent_agents,
                   (n) => setAgent('max_concurrent_agents', n),
                   'set-max-concurrent',
+                  'Implementers, over all projects',
                 )}
                 {numField(
-                  'Max concurrent plans',
+                  'Reviewers and planners at once',
                   form.agent.max_concurrent_plans,
                   (n) => setAgent('max_concurrent_plans', n),
                   'set-max-concurrent-plans',
+                  'Over all projects',
                 )}
                 {numField(
-                  'Max turns',
+                  'Prompts per run',
                   form.agent.max_turns,
                   (n) => setAgent('max_turns', n),
                   'set-max-turns',
+                  'The first is the task, others ask to finish',
                 )}
-              </div>
-              <div class="settings-row">
                 {numField(
-                  'Max continuations',
+                  'Runs without progress',
                   form.agent.max_continuations,
                   (n) => setAgent('max_continuations', n),
                   'set-max-continuations',
+                  'Then the ticket waits for you. 0: no limit',
                 )}
                 {numField(
-                  'Turn timeout (ms)',
+                  'Longest prompt, minutes',
                   form.agent.turn_timeout_ms,
                   (n) => setAgent('turn_timeout_ms', n),
                   'set-turn-timeout',
+                  undefined,
+                  60_000,
                 )}
-              </div>
-              <div class="settings-row">
                 {numField(
-                  'Stall timeout (ms)',
+                  'Restart when silent for, minutes',
                   form.agent.stall_timeout_ms,
                   (n) => setAgent('stall_timeout_ms', n),
                   'set-stall-timeout',
+                  undefined,
+                  60_000,
                 )}
                 {numField(
-                  'Max retry backoff (ms)',
+                  'Longest wait between retries, seconds',
                   form.agent.max_retry_backoff_ms,
                   (n) => setAgent('max_retry_backoff_ms', n),
                   'set-retry-backoff',
+                  undefined,
+                  1000,
+                )}
+                {numField(
+                  'Look for work every, seconds',
+                  form.polling.interval_ms,
+                  (n) => setForm((f) => (f ? { ...f, polling: { interval_ms: n } } : f)),
+                  'set-poll-interval',
+                  undefined,
+                  1000,
                 )}
               </div>
               <label class="field check">
@@ -214,13 +245,7 @@ export function SettingsModal(props: { onClose: () => void }) {
             </div>
 
             <div class="settings-group">
-              <div class="settings-h">Polling &amp; workspace</div>
-              {numField(
-                'Poll interval (ms)',
-                form.polling.interval_ms,
-                (n) => setForm((f) => (f ? { ...f, polling: { interval_ms: n } } : f)),
-                'set-poll-interval',
-              )}
+              <div class="settings-h">Workspace</div>
               <label class="field">
                 <span>Workspace mode</span>
                 <select
@@ -228,14 +253,14 @@ export function SettingsModal(props: { onClose: () => void }) {
                   value={form.workspace.mode}
                   onChange={(e) => setWorkspace('mode', (e.target as HTMLSelectElement).value)}
                 >
-                  <option value="single_dir">
-                    single_dir — one project dir, one task at a time
+                  <option value="single_dir">In the project folder, one ticket at a time</option>
+                  <option value="worktree">
+                    A separate git worktree per ticket, several at a time
                   </option>
-                  <option value="worktree">worktree — isolated per-ticket worktrees</option>
                 </select>
               </label>
               <span class="muted" style="font-size:11px">
-                Mode applies immediately when no agents are running; otherwise on the next restart.
+                Applies at once if no agent is running, else at the next restart.
               </span>
               {form.workspace.mode === 'worktree' && (
                 <>
@@ -258,7 +283,7 @@ export function SettingsModal(props: { onClose: () => void }) {
                         setWorkspace('merge_on_accept', (e.target as HTMLInputElement).checked)
                       }
                     />
-                    <span>Merge the issue branch into base on accept</span>
+                    <span>Merge the ticket's branch when it is accepted</span>
                   </label>
                 </>
               )}
@@ -267,7 +292,7 @@ export function SettingsModal(props: { onClose: () => void }) {
             <div class="settings-group">
               <div class="settings-h">Plan mode</div>
               <label class="field">
-                <span>Question mode</span>
+                <span>When the planner asks you something</span>
                 <select
                   data-test="set-plan-qa-mode"
                   value={form.plan.qa_mode}
@@ -277,16 +302,10 @@ export function SettingsModal(props: { onClose: () => void }) {
                     )
                   }
                 >
-                  <option value="live">
-                    live — agent waits, your answer continues it instantly
-                  </option>
-                  <option value="pause">pause — ticket parks for input, resumes on answer</option>
+                  <option value="live">The agent waits and continues at once</option>
+                  <option value="pause">The agent stops and resumes when you answer</option>
                 </select>
               </label>
-              <span class="muted" style="font-size:11px">
-                How the planning agent surfaces a clarifying question while it works on a Backlog
-                ticket.
-              </span>
             </div>
           </div>
         )}

@@ -31,6 +31,7 @@ import type {
   FactoryResultDTO,
   FactoryRunDTO,
   OrderDTO,
+  PipelineOverview,
   PlanDTO,
   PlanTextAnchor,
   ProjectCapabilities,
@@ -155,6 +156,31 @@ export const hostApi = {
 // per-project
 // =====================================================================================
 
+/** Settings to change; `null` removes one (back to its default). */
+export interface PipelinePatch {
+  board_tickets?: boolean;
+  auto_accept?: boolean;
+  check_command?: string | null;
+  max_rework_rounds?: number;
+  max_ticket_cost_usd?: number | null;
+  post_merge_check?: boolean;
+  deploy_command?: string | null;
+  smoke_command?: string | null;
+  rollback_command?: string | null;
+  preview?: { start: string; url?: string } | null;
+  agents?: Record<
+    string,
+    {
+      enabled?: boolean;
+      model?: string | null;
+      effort?: string | null;
+      instructions?: string | null;
+      name?: string;
+      runs_code?: boolean;
+    } | null
+  >;
+}
+
 export interface ProjectApi {
   readonly projectId: string;
   // run state
@@ -229,7 +255,12 @@ export interface ProjectApi {
     auto_approve: boolean;
   }): Promise<FactoryResultDTO>;
   factoryAction(runId: string, action: FactoryAction): Promise<FactoryResultDTO>;
-  factoryLogStream(stage: string): EventSource;
+  // pipeline
+  pipeline(): Promise<PipelineOverview>;
+  /** JSON merge patch of the project's pipeline settings; resolves to the new overview. */
+  updatePipeline(patch: PipelinePatch): Promise<PipelineOverview>;
+  startPreview(id: string): Promise<{ ok: true; url: string } | { ok: false; error: string }>;
+  stopPreview(id: string): Promise<{ stopped: boolean }>;
   // dev server
   devServerStatus(): Promise<DevServerStatus>;
   startDevServer(): Promise<{ started: boolean; reason?: string }>;
@@ -379,8 +410,17 @@ export function projectApi(projectId: string): ProjectApi {
       send(`${base}/factory/${encodeURIComponent(runId)}/${action}`, 'POST').then((r) =>
         planResult<FactoryResultDTO>(r),
       ),
-    factoryLogStream: (stage) =>
-      new EventSource(`${base}/factory-stages/${encodeURIComponent(stage)}/logs`),
+
+    // ---- pipeline ----
+    pipeline: () => getJson<PipelineOverview>(`${base}/pipeline`),
+    updatePipeline: (patch) =>
+      send(`${base}/pipeline`, 'PATCH', patch).then((r) => jsonOrThrow<PipelineOverview>(r)),
+    startPreview: (id) =>
+      send(`${issue(id)}/preview`, 'POST').then((r) =>
+        planResult<{ ok: true; url: string } | { ok: false; error: string }>(r),
+      ),
+    stopPreview: (id) =>
+      send(`${issue(id)}/preview`, 'DELETE').then((r) => jsonOrThrow<{ stopped: boolean }>(r)),
 
     // ---- dev server ----
     devServerStatus: () => getJson<DevServerStatus>(`${base}/dev-server`),

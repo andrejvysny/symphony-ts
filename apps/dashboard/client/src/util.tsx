@@ -228,7 +228,7 @@ export function useDrawerWidth() {
 
 /** Live ping dot (animated) — used for running agents/lanes. */
 export function LiveDot() {
-  return <span class="live" />;
+  return <span class="live-dot" />;
 }
 
 /** Solid pulsing dot — compact running indicator. */

@@ -5,6 +5,29 @@
  * component can `import type { … } from './api.js'` (which re-exports this module verbatim).
  */
 
+import type {
+  BoardPipelineDTO,
+  IssuePipeline,
+  LiveStage,
+  PipelineAgentInfo,
+  PipelineMetrics,
+  PipelineOverview,
+  StageRecord,
+  StageStatus,
+} from '@symphony/core';
+
+// The pipeline types are the server's own (type-only, so nothing of it is bundled).
+export type {
+  BoardPipelineDTO,
+  IssuePipeline,
+  LiveStage,
+  PipelineAgentInfo,
+  PipelineMetrics,
+  PipelineOverview,
+  StageRecord,
+  StageStatus,
+};
+
 export interface BoardStateDTO {
   id: string;
   name: string;
@@ -172,7 +195,8 @@ export interface FactoryDetailDTO {
     held: string | null;
     costUsd: number;
   }>;
-  stages: Array<{ key: string; kind: 'plan' | 'verify' | 'audit'; issueId?: string }>;
+  /** The run's agents at work now. */
+  stages: LiveStage[];
   costUsd: number;
   /** Nothing more happens until the operator acts on `run.attention`. */
   stuck: boolean;
@@ -203,6 +227,10 @@ export interface BoardIssueDTO {
   updatedAt: string | null;
   /** Plan-mode status for the card badge; null when the ticket has no plan. */
   plan_status: PlanStatus | null;
+  /** Why the pipeline will not continue without the operator; null when it is not held. */
+  held: string | null;
+  /** Checks and reviews of the current attempt; null before an implementer was assigned. */
+  pipeline: BoardPipelineDTO | null;
 }
 export interface BoardData {
   states: BoardStateDTO[];
@@ -258,6 +286,11 @@ export interface IssueDetailDTO {
   worktree_path: string | null;
   /** Plan-mode artifact (generated plan + Q&A + comments); null until a plan run starts. */
   plan: PlanDTO | null;
+  held: string | null;
+  /** Every finished check and review, with its report. */
+  pipeline: IssuePipeline | null;
+  /** Address of the ticket's running preview. */
+  preview_url: string | null;
 }
 export interface TodoItem {
   content: string;
@@ -265,7 +298,12 @@ export interface TodoItem {
   activeForm?: string;
 }
 export interface SessionInfo {
+  /** Addresses the session; for a reviewer it is a stage key, not a ticket id. */
   issue_id: string;
+  /** The ticket it works on; null for a factory run's planner and auditor. */
+  subject_issue_id: string | null;
+  /** Agent id: `implementer`, `security`, … */
+  role: string;
   issue_identifier: string;
   state: string;
   session_id: string | null;

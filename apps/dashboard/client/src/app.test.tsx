@@ -11,9 +11,12 @@ import { App } from './app.js';
 import { SELECTED_KEY } from './use-dashboard.js';
 import {
   activity,
+  boardIssue,
+  boardOf,
   FakeEventSource,
   installEventSource,
   installFetch,
+  pipelineOverview,
   project,
   projectActivity,
   projectCaps,
@@ -212,5 +215,65 @@ describe('factory tab', () => {
     await waitFor(() =>
       expect(fetchStub.matching('/factory/f1/approve').map((c) => c.method)).toEqual(['POST']),
     );
+  });
+});
+
+describe('board and pipeline', () => {
+  const open = (...issues: Array<ReturnType<typeof boardIssue>>) => {
+    fetchStub = installFetch({
+      projects: [project('p1', 'Project One')],
+      activity: activity([projectActivity('p1')]),
+      scoped: { p1: { board: boardOf(...issues), pipeline: pipelineOverview() } },
+    });
+    render(<App />);
+  };
+  const sent = (method: string) => fetchStub.calls.filter((c) => c.method === method);
+
+  it('assigns a backlog ticket to an agent from its card', async () => {
+    open(boardIssue('A-1', 'Backlog'));
+    fireEvent.click(await screen.findByText('Assign to agent'));
+    await waitFor(() => expect(sent('POST').some((c) => c.url.endsWith('/refresh'))).toBe(true));
+    expect(sent('PATCH')[0]).toMatchObject({
+      url: '/api/v1/projects/p1/issues/A-1/state',
+      body: { stateId: 'Todo' },
+    });
+  });
+
+  it('turns a reviewer on from the diagram', async () => {
+    open();
+    const toggle = await screen.findByTestId('agent-switch-qa');
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(toggle);
+    await waitFor(() => expect(sent('PATCH')).toHaveLength(1));
+    expect(sent('PATCH')[0]).toMatchObject({
+      url: '/api/v1/projects/p1/pipeline',
+      body: { agents: { qa: { enabled: true } } },
+    });
+    // The implementer cannot be turned off.
+    expect(screen.queryByTestId('agent-switch-implementer')).toBeNull();
+  });
+
+  it('shows only the tickets that wait for the user, or match the search', async () => {
+    open(boardIssue('A-1', 'Backlog'), boardIssue('A-2', 'Review'));
+    fireEvent.click(await screen.findByTestId('only-you'));
+    await waitFor(() => expect(screen.queryByText('Title of A-1')).toBeNull());
+    expect(screen.getByText('Title of A-2')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('only-you'));
+    fireEvent.input(screen.getByTestId('board-search'), { target: { value: 'a-1' } });
+    await waitFor(() => expect(screen.queryByText('Title of A-2')).toBeNull());
+    expect(screen.getByText('Title of A-1')).toBeTruthy();
+  });
+
+  it('opens views and dialogs from the keyboard, but not while typing', async () => {
+    open();
+    const search = await screen.findByTestId('board-search');
+    fireEvent.keyDown(search, { key: 'n' });
+    expect(screen.queryByTestId('create-modal')).toBeNull();
+    fireEvent.keyDown(document.body, { key: 'n' });
+    expect(await screen.findByTestId('create-modal')).toBeTruthy();
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('create-modal')).toBeNull());
+    fireEvent.keyDown(document.body, { key: '2' });
+    expect(await screen.findByTestId('set-check_command')).toBeTruthy();
   });
 });

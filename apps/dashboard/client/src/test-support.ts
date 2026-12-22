@@ -6,10 +6,13 @@
 
 import type {
   ActivityDTO,
+  BoardIssueDTO,
   BoardData,
   FactoryDetailDTO,
   HelloEvent,
   HostCapabilities,
+  PipelineAgentInfo,
+  PipelineOverview,
   ProjectActivity,
   ProjectCapabilities,
   ProjectDTO,
@@ -21,6 +24,8 @@ import type {
 export interface FetchCall {
   url: string;
   method: string;
+  /** The parsed JSON body, when one was sent. */
+  body?: unknown;
 }
 
 /** A minimal `Response` — only what `api.ts` reads (`ok`/`status`/`json()`). */
@@ -121,6 +126,87 @@ export function emptyBoard(): BoardData {
   };
 }
 
+export function boardIssue(
+  id: string,
+  state: string,
+  over: Partial<BoardIssueDTO> = {},
+): BoardIssueDTO {
+  return {
+    id,
+    identifier: id,
+    title: `Title of ${id}`,
+    state,
+    priority: null,
+    type: null,
+    rank: null,
+    blocked_by: [],
+    labels: [],
+    url: null,
+    status: 'idle',
+    createdAt: null,
+    updatedAt: null,
+    plan_status: null,
+    held: null,
+    pipeline: null,
+    ...over,
+  } as BoardIssueDTO;
+}
+
+export function boardOf(...issues: BoardIssueDTO[]): BoardData {
+  const board = emptyBoard();
+  for (const i of issues) (board.columns[i.state] ??= []).push(i);
+  return board;
+}
+
+function agentInfo(
+  id: string,
+  phase: PipelineAgentInfo['phase'],
+  over: Partial<PipelineAgentInfo> = {},
+): PipelineAgentInfo {
+  return {
+    id,
+    name: `${id} agent`,
+    description: `What ${id} does`,
+    phase,
+    enabled: true,
+    optional: true,
+    custom: false,
+    model: null,
+    effort: null,
+    instructions: null,
+    ...over,
+  };
+}
+
+/** Acceptance and security review are on, QA is off. */
+export function pipelineOverview(over: Partial<PipelineOverview> = {}): PipelineOverview {
+  return {
+    unavailable: null,
+    settings: {
+      board_tickets: true,
+      auto_accept: false,
+      check_command: 'pnpm test',
+      max_rework_rounds: 3,
+      max_ticket_cost_usd: null,
+      post_merge_check: true,
+      deploy_command: null,
+      smoke_command: null,
+      rollback_command: null,
+      preview: null,
+    },
+    agents: [
+      agentInfo('implementer', 'build', { optional: false }),
+      agentInfo('verifier', 'review'),
+      agentInfo('security', 'review'),
+      agentInfo('qa', 'review', { enabled: false }),
+      agentInfo('incident', 'release'),
+    ],
+    live: [],
+    metrics: { merged: 0, firstPass: 0, reworks: 0, avgCostUsd: 0, waiting: 0, rejections: [] },
+    ...over,
+  };
+}
+
 export function emptySnapshot(): StateSnapshot {
   return {
     counts: { running: 0, claimed: 0, blocked: 0, retrying: 0, completed: 0, paused: 0 },
@@ -190,6 +276,7 @@ export interface ScopedFixture {
   meta?: RuntimeInfo;
   capabilities?: ProjectCapabilities;
   factory?: FactoryDetailDTO;
+  pipeline?: PipelineOverview;
   /** When set, EVERY scoped route for this project fails with this status+code. */
   fail?: { status: number; code: string };
 }
@@ -222,7 +309,8 @@ export function installFetch(options: FetchStubOptions): FetchStub {
   globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : String(input);
     const method = (init?.method ?? 'GET').toUpperCase();
-    calls.push({ url, method });
+    const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined;
+    calls.push({ url, method, ...(body !== undefined ? { body } : {}) });
     const path = url.split('?')[0] ?? url;
 
     if (path === '/api/v1/capabilities')
@@ -250,6 +338,8 @@ export function installFetch(options: FetchStubOptions): FetchStub {
           return Promise.resolve(jsonResponse(fx.meta ?? runtimeInfo()));
         case 'capabilities':
           return Promise.resolve(jsonResponse(fx.capabilities ?? projectCaps()));
+        case 'pipeline':
+          return Promise.resolve(jsonResponse(fx.pipeline ?? {}));
         case 'factory':
           return Promise.resolve(jsonResponse({ runs: fx.factory ? [fx.factory.run] : [] }));
         default:

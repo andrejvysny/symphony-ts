@@ -7,11 +7,15 @@ import {
   type BoardStateDTO,
   type IssueDetailDTO,
   ISSUE_TYPES,
+  type PipelineOverview,
   type LabelInfo,
   type RuntimeInfo,
   type SessionInfo,
 } from './api.js';
+import { COMPLEXITIES, EFFORTS, MODELS, withCurrent } from './agent-options.js';
 import { renderMd } from './markdown.js';
+import type { Position } from './pipeline-model.js';
+import { TicketProgress } from './ticket-progress.js';
 import {
   describeActivity,
   fmt,
@@ -31,30 +35,6 @@ const PRIORITIES: { value: number | null; label: string }[] = [
   { value: null, label: 'None' },
 ];
 
-// Per-task agent overrides. Empty value = inherit the workflow's global agent config.
-const MODELS: { value: string; label: string }[] = [
-  { value: '', label: 'Default (workflow)' },
-  { value: 'claude-opus-4-8', label: 'Opus 4.8' },
-  { value: 'claude-opus-4-7', label: 'Opus 4.7' },
-  { value: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
-  { value: 'claude-haiku-4-5', label: 'Haiku 4.5' },
-  { value: 'claude-fable-5', label: 'Fable 5' },
-];
-const EFFORTS: { value: string; label: string }[] = [
-  { value: '', label: 'Default' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-  { value: 'xhigh', label: 'X-High' },
-  { value: 'max', label: 'Max' },
-];
-// Complexity rating → agent profile (effort + verification depth); '' = default profile.
-const COMPLEXITIES: { value: string; label: string }[] = [
-  { value: '', label: 'Default' },
-  { value: 'simple', label: 'Simple' },
-  { value: 'standard', label: 'Standard' },
-  { value: 'complex', label: 'Complex' },
-];
 // Ticket type select options (derived from the shared ISSUE_TYPES so client/server stay in sync).
 const TYPE_OPTS: { value: string; label: string }[] = [
   { value: '', label: 'None' },
@@ -110,6 +90,7 @@ function clipboardImages(e: ClipboardEvent): File[] {
 
 export function CreateTicketModal(props: {
   states: BoardStateDTO[];
+  meta: RuntimeInfo | null;
   preselectedStateId?: string | null;
   onClose: () => void;
   onCreated: () => void;
@@ -157,7 +138,9 @@ export function CreateTicketModal(props: {
       return a.filter((x) => x.id !== id);
     });
 
-  const submit = async () => {
+  // The lane agents take their work from; creating a ticket there assigns it at once.
+  const entry = props.states.find((s) => s.name === props.meta?.active_states[0]);
+  const submit = async (target: string) => {
     if (!title.trim()) {
       setErr('Title is required');
       return;
@@ -168,7 +151,7 @@ export function CreateTicketModal(props: {
       const form = new FormData();
       form.set('title', title);
       if (description) form.set('description', description);
-      if (stateId) form.set('stateId', stateId);
+      if (target) form.set('stateId', target);
       if (model) form.set('model', model);
       if (effort) form.set('effort', effort);
       if (complexity) form.set('complexity', complexity);
@@ -183,7 +166,16 @@ export function CreateTicketModal(props: {
 
   return (
     <div class="overlay" onClick={props.onClose}>
-      <div class="modal create-modal" data-test="create-modal" onClick={(e) => e.stopPropagation()}>
+      <div
+        class="modal create-modal"
+        role="dialog"
+        aria-label="New ticket"
+        data-test="create-modal"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void submit(stateId);
+        }}
+      >
         <div class="modal-head">
           <h3>New ticket</h3>
           <button class="iconbtn" data-test="create-close" title="Close" onClick={props.onClose}>
@@ -199,16 +191,19 @@ export function CreateTicketModal(props: {
           <span>Title</span>
           <input
             data-test="ticket-title"
-            placeholder="Short, imperative summary…"
+            autofocus
+            placeholder="What should be different afterwards"
             value={title}
             onInput={(e) => setTitle((e.target as HTMLInputElement).value)}
           />
         </label>
         <label class="field">
-          <span>Description (markdown)</span>
+          <span>Description</span>
           <textarea
             data-test="ticket-desc"
-            placeholder="Context, acceptance criteria, links… (paste screenshots with ⌘V)"
+            placeholder={
+              'Context and links. Markdown works; paste screenshots.\n\n## Acceptance criteria\n- One line for each thing a reviewer can check'
+            }
             value={description}
             onInput={(e) => setDescription((e.target as HTMLTextAreaElement).value)}
             onPaste={(e) => {
@@ -337,8 +332,25 @@ export function CreateTicketModal(props: {
           <button class="btn ghost sm" onClick={props.onClose}>
             Cancel
           </button>
-          <button class="btn primary sm" data-test="create-submit" disabled={busy} onClick={submit}>
-            {busy ? 'Creating…' : 'Create'}
+          {entry && stateId !== entry.id && (
+            <button
+              class="btn sm"
+              data-test="create-assign"
+              disabled={busy}
+              title="An agent starts on it as soon as one is free"
+              onClick={() => void submit(entry.id)}
+            >
+              Create and assign
+            </button>
+          )}
+          <button
+            class="btn primary sm"
+            data-test="create-submit"
+            disabled={busy}
+            title="Ctrl or ⌘ + Enter"
+            onClick={() => void submit(stateId)}
+          >
+            {busy ? 'Creating…' : stateId === entry?.id ? 'Create and assign' : 'Create'}
           </button>
         </div>
       </div>
@@ -351,10 +363,12 @@ export function TicketModal(props: {
   states: BoardStateDTO[];
   session: SessionInfo | undefined;
   meta: RuntimeInfo | null;
+  overview: PipelineOverview | null;
+  at: Position | undefined;
   onClose: () => void;
   onChanged: () => void;
-  /** Jump to the live agent view for this ticket (shown only while a session is running). */
-  onViewRunningAgent?: (issueId: string) => void;
+  /** Watch the implementer (the ticket's id) or one of its reviewers (a stage key). */
+  onOpenAgent: (key: string) => void;
   /** Open the read-only Plan panel for this ticket (shown only for Backlog tickets). */
   onOpenPlan?: (issue: BoardIssueDTO) => void;
 }) {
@@ -426,9 +440,12 @@ export function TicketModal(props: {
       setErr((e as Error).message);
     }
   }, [i.id, api, api.projectId]);
+  // The board pushes a new `issue` whenever something changed; the reports come with the detail.
+  const steps = i.pipeline;
+  const stamp = `${i.updatedAt}|${i.state}|${i.held}|${steps?.round}|${steps?.steps.length}`;
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, stamp]);
   useEffect(() => {
     api
       .labels()
@@ -476,10 +493,10 @@ export function TicketModal(props: {
     touch();
   };
 
-  const save = async () => {
+  const save = async (): Promise<boolean> => {
     if (!title.trim()) {
       setErr('Title is required');
-      return;
+      return false;
     }
     setBusy(true);
     setErr(null);
@@ -499,8 +516,10 @@ export function TicketModal(props: {
       setSaved(true);
       await load();
       props.onChanged();
+      return true;
     } catch (e) {
       setErr((e as Error).message);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -513,10 +532,6 @@ export function TicketModal(props: {
   const inReview = reviewState !== undefined && currentState === reviewState;
   const doneState = props.states.find((s) => s.type === 'completed');
   const cancelledState = props.states.find((s) => s.type === 'canceled' || s.type === 'cancelled');
-  const inProgressName = props.meta?.in_progress_state;
-  const reworkState = inProgressName
-    ? props.states.find((s) => s.name === inProgressName)
-    : undefined;
   // Entry lane = first active state (e.g. Todo): the queue the orchestrator dispatches FROM, promoting
   // it to In Progress only on actual pickup. Rework targets this (not In Progress directly) so a
   // reworked ticket waits in the queue instead of falsely showing as active while another agent runs.
@@ -565,14 +580,16 @@ export function TicketModal(props: {
     }
   };
 
-  // Dispatch: move the ticket into the In Progress lane and poke the orchestrator so the agent picks
-  // it up now (the configured in_progress_state is the active lane the orchestrator dispatches from).
-  const dispatch = async () => {
-    if (!reworkState) return;
+  // Assign: put it in the lane agents take work from, and have the orchestrator look at once. It
+  // moves on to In Progress by itself when an agent really starts.
+  const assign = async () => {
+    if (!entryLaneState) return;
     setBusy(true);
     setErr(null);
     try {
-      if (currentState !== reworkState.name) await api.moveIssue(i.id, reworkState.id);
+      if (dirtyRef.current && !(await save())) return;
+      if (!props.meta?.active_states.includes(currentState))
+        await api.moveIssue(i.id, entryLaneState.id);
       await api.refresh().catch(() => undefined);
       await load();
       props.onChanged();
@@ -633,6 +650,7 @@ export function TicketModal(props: {
   const scope = i.identifier.split('-')[0] ?? 'SYM';
   const worktree = detail?.worktree_path ?? null;
   const attachments = detail?.attachments ?? [];
+  const checking = inReview && props.at?.state !== 'you';
   const curType = props.states.find((s) => s.name === currentState)?.type ?? '';
   const isTerminalState =
     curType === 'completed' || curType === 'canceled' || curType === 'cancelled';
@@ -646,7 +664,13 @@ export function TicketModal(props: {
 
   return (
     <div class="overlay" onClick={props.onClose}>
-      <div class="ticket" data-test="ticket-detail" onClick={(e) => e.stopPropagation()}>
+      <div
+        class="ticket"
+        role="dialog"
+        aria-label={`${i.identifier} ${i.title}`}
+        data-test="ticket-detail"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div class="ticket-head">
           <div class="crumb">
             <span class="scope">{scope}</span>
@@ -726,6 +750,18 @@ export function TicketModal(props: {
               <div class="err-banner" style="border-radius:7px">
                 {err}
               </div>
+            )}
+
+            {props.overview && (
+              <TicketProgress
+                issue={i}
+                detail={detail}
+                overview={props.overview}
+                at={props.at}
+                session={props.session}
+                onOpenAgent={props.onOpenAgent}
+                onChanged={() => void load()}
+              />
             )}
 
             <div class="section">
@@ -896,19 +932,122 @@ export function TicketModal(props: {
           </div>
 
           <div class="ticket-side">
+            {props.session ? (
+              <button
+                class="btn primary block"
+                data-test="view-running-agent"
+                onClick={() => props.onOpenAgent(i.id)}
+              >
+                Watch the agent
+              </button>
+            ) : !isTerminalState && !inReview && entryLaneState ? (
+              <div class="assign">
+                <button
+                  class="btn primary block"
+                  data-test="dispatch-agent"
+                  disabled={busy}
+                  onClick={() => void assign()}
+                >
+                  {props.meta?.active_states.includes(currentState)
+                    ? 'Start now'
+                    : 'Assign to agent'}
+                </button>
+                <p class="hint">
+                  {props.meta?.active_states.includes(currentState)
+                    ? (props.at?.note ?? 'Waiting for an agent')
+                    : 'Claude implements it, then the pipeline checks the result.'}
+                </p>
+              </div>
+            ) : null}
+            {inReview && (
+              <>
+                <div class="review-actions" data-test="review-actions">
+                  {checking && (
+                    <p class="hint">
+                      Its reviewers are not done yet. You can still decide now; that ends their
+                      work.
+                    </p>
+                  )}
+                  <textarea
+                    class="review-notes"
+                    data-test="review-notes"
+                    placeholder="Notes for the agent (optional). Paste screenshots."
+                    value={reviewNotes}
+                    disabled={busy}
+                    onInput={(e) => setReviewNotes((e.target as HTMLTextAreaElement).value)}
+                    onPaste={(e) => {
+                      const imgs = clipboardImages(e);
+                      if (!imgs.length) return;
+                      e.preventDefault();
+                      // Upload each screenshot as an issue attachment, then reference it in the note so
+                      // the rework comment carries it and the agent sees it on the next run.
+                      void (async () => {
+                        setBusy(true);
+                        setErr(null);
+                        try {
+                          for (const f of imgs) {
+                            const form = new FormData();
+                            form.append('files', f, f.name);
+                            const { url } = await api.addAttachment(i.id, form);
+                            setReviewNotes(
+                              (n) =>
+                                `${n}${n && !n.endsWith('\n') ? '\n' : ''}![${f.name}](${url})\n`,
+                            );
+                          }
+                          await load();
+                        } catch (e2) {
+                          setErr((e2 as Error).message);
+                        } finally {
+                          setBusy(false);
+                        }
+                      })();
+                    }}
+                  />
+                  <div class="review-btns">
+                    <button
+                      class="btn sm primary"
+                      data-test="review-accept"
+                      disabled={busy || !doneState}
+                      title={doneState ? 'Merge the work and close the ticket' : 'no Done state'}
+                      onClick={() => void reviewMove(doneState)}
+                    >
+                      Accept
+                    </button>
+                    <button
+                      class="btn sm"
+                      data-test="review-rework"
+                      disabled={busy || !entryLaneState}
+                      title={
+                        entryLaneState
+                          ? 'Send it back to the implementer with your notes'
+                          : 'no entry-lane state'
+                      }
+                      onClick={() => void reworkAction()}
+                    >
+                      Send back
+                    </button>
+                    <button
+                      class="btn sm danger"
+                      data-test="review-discard"
+                      disabled={busy || !cancelledState}
+                      title={cancelledState ? 'Close it without merging' : 'no Cancelled state'}
+                      onClick={() => void reviewMove(cancelledState)}
+                    >
+                      Discard
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+
             {props.meta && i.state === props.meta.backlog_state && props.onOpenPlan && (
               <button
-                class="btn block plan-cta"
+                class="btn block"
                 data-test="plan-button"
-                title="Investigate read-only and draft an implementation plan to review before implementing"
+                title="An agent reads the code and drafts a plan for you to edit and approve first"
                 onClick={() => props.onOpenPlan?.(i)}
               >
-                <span class="plan-cta-ic" aria-hidden="true">
-                  📋
-                </span>
-                <span class="plan-cta-text">
-                  {i.plan_status && i.plan_status !== 'failed' ? 'Open plan' : 'Plan this ticket'}
-                </span>
+                {i.plan_status && i.plan_status !== 'failed' ? 'Open plan' : 'Plan it first'}
                 {i.plan_status && (
                   <span class={`plan-badge ${i.plan_status}`}>
                     {i.plan_status.replace('_', ' ')}
@@ -916,26 +1055,6 @@ export function TicketModal(props: {
                 )}
               </button>
             )}
-            {isRunning && props.onViewRunningAgent ? (
-              <button
-                class="btn primary block dispatch-btn"
-                data-test="view-running-agent"
-                title="Open the live agent view for this ticket"
-                onClick={() => props.onViewRunningAgent?.(i.id)}
-              >
-                ▶ View running agent
-              </button>
-            ) : !isTerminalState && reworkState ? (
-              <button
-                class="btn primary block dispatch-btn"
-                data-test="dispatch-agent"
-                disabled={busy}
-                title={`Dispatch — move to ${reworkState.name} and run now`}
-                onClick={() => void dispatch()}
-              >
-                ▶ Dispatch to agent
-              </button>
-            ) : null}
 
             <label class="field" style="margin:0">
               <span>Status</span>
@@ -963,59 +1082,53 @@ export function TicketModal(props: {
               </div>
             </label>
 
-            <div class="field" style="margin:0">
-              <span>Assignee</span>
-              <div class="assignee" data-test="assignee">
-                <span class="ai-badge">AI</span>
-                <span class="an">{backend}</span>
-              </div>
-            </div>
+            <div class="two">
+              <label class="field" style="margin:0">
+                <span>Priority</span>
+                <div class={`select-icon${priorityMeta(priority) ? ' has-ic' : ''}`}>
+                  {priorityMeta(priority) && (
+                    <span class={`si-ic prio ${priorityMeta(priority)!.cls}`}>
+                      {priorityMeta(priority)!.icon}
+                    </span>
+                  )}
+                  <select
+                    data-test="edit-priority"
+                    disabled={busy}
+                    value={priority === null ? 'none' : String(priority)}
+                    onChange={(e) => {
+                      const v = (e.target as HTMLSelectElement).value;
+                      setPriority(v === 'none' ? null : Number(v));
+                      touch();
+                    }}
+                  >
+                    {PRIORITIES.map((p) => (
+                      <option key={p.label} value={p.value === null ? 'none' : String(p.value)}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </label>
 
-            <label class="field" style="margin:0">
-              <span>Priority</span>
-              <div class={`select-icon${priorityMeta(priority) ? ' has-ic' : ''}`}>
-                {priorityMeta(priority) && (
-                  <span class={`si-ic prio ${priorityMeta(priority)!.cls}`}>
-                    {priorityMeta(priority)!.icon}
-                  </span>
-                )}
+              <label class="field" style="margin:0">
+                <span>Type</span>
                 <select
-                  data-test="edit-priority"
+                  data-test="edit-type"
                   disabled={busy}
-                  value={priority === null ? 'none' : String(priority)}
+                  value={ticketType}
                   onChange={(e) => {
-                    const v = (e.target as HTMLSelectElement).value;
-                    setPriority(v === 'none' ? null : Number(v));
+                    setTicketType((e.target as HTMLSelectElement).value);
                     touch();
                   }}
                 >
-                  {PRIORITIES.map((p) => (
-                    <option key={p.label} value={p.value === null ? 'none' : String(p.value)}>
-                      {p.label}
+                  {TYPE_OPTS.map((t) => (
+                    <option key={t.value} value={t.value}>
+                      {t.label}
                     </option>
                   ))}
                 </select>
-              </div>
-            </label>
-
-            <label class="field" style="margin:0">
-              <span>Type</span>
-              <select
-                data-test="edit-type"
-                disabled={busy}
-                value={ticketType}
-                onChange={(e) => {
-                  setTicketType((e.target as HTMLSelectElement).value);
-                  touch();
-                }}
-              >
-                {TYPE_OPTS.map((t) => (
-                  <option key={t.value} value={t.value}>
-                    {t.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+              </label>
+            </div>
 
             <label class="field" style="margin:0">
               <span>Model</span>
@@ -1028,7 +1141,7 @@ export function TicketModal(props: {
                   touch();
                 }}
               >
-                {MODELS.map((m) => (
+                {withCurrent(MODELS, model).map((m) => (
                   <option key={m.value} value={m.value}>
                     {m.label}
                   </option>
@@ -1036,43 +1149,45 @@ export function TicketModal(props: {
               </select>
             </label>
 
-            <label class="field" style="margin:0">
-              <span>Effort</span>
-              <select
-                data-test="edit-effort"
-                disabled={busy}
-                value={effort}
-                onChange={(e) => {
-                  setEffort((e.target as HTMLSelectElement).value as '' | AgentEffort);
-                  touch();
-                }}
-              >
-                {EFFORTS.map((x) => (
-                  <option key={x.value} value={x.value}>
-                    {x.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div class="two">
+              <label class="field" style="margin:0">
+                <span>Effort</span>
+                <select
+                  data-test="edit-effort"
+                  disabled={busy}
+                  value={effort}
+                  onChange={(e) => {
+                    setEffort((e.target as HTMLSelectElement).value as '' | AgentEffort);
+                    touch();
+                  }}
+                >
+                  {EFFORTS.map((x) => (
+                    <option key={x.value} value={x.value}>
+                      {x.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
 
-            <label class="field" style="margin:0">
-              <span>Complexity</span>
-              <select
-                data-test="edit-complexity"
-                disabled={busy}
-                value={complexity}
-                onChange={(e) => {
-                  setComplexity((e.target as HTMLSelectElement).value as '' | IssueComplexity);
-                  touch();
-                }}
-              >
-                {COMPLEXITIES.map((x) => (
-                  <option key={x.value} value={x.value}>
-                    {x.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+              <label class="field" style="margin:0">
+                <span>Complexity</span>
+                <select
+                  data-test="edit-complexity"
+                  disabled={busy}
+                  value={complexity}
+                  onChange={(e) => {
+                    setComplexity((e.target as HTMLSelectElement).value as '' | IssueComplexity);
+                    touch();
+                  }}
+                >
+                  {COMPLEXITIES.map((x) => (
+                    <option key={x.value} value={x.value}>
+                      {x.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
 
             <div>
               <div class="label">Labels</div>
@@ -1154,83 +1269,6 @@ export function TicketModal(props: {
                 </div>
               );
             })()}
-
-            {inReview && (
-              <>
-                <div class="hr" />
-                <div class="review-actions" data-test="review-actions">
-                  <div class="label">Review</div>
-                  <textarea
-                    class="review-notes"
-                    data-test="review-notes"
-                    placeholder="Notes (optional, attached to the action)… paste screenshots with ⌘V"
-                    value={reviewNotes}
-                    disabled={busy}
-                    onInput={(e) => setReviewNotes((e.target as HTMLTextAreaElement).value)}
-                    onPaste={(e) => {
-                      const imgs = clipboardImages(e);
-                      if (!imgs.length) return;
-                      e.preventDefault();
-                      // Upload each screenshot as an issue attachment, then reference it in the note so
-                      // the rework comment carries it and the agent sees it on the next run.
-                      void (async () => {
-                        setBusy(true);
-                        setErr(null);
-                        try {
-                          for (const f of imgs) {
-                            const form = new FormData();
-                            form.append('files', f, f.name);
-                            const { url } = await api.addAttachment(i.id, form);
-                            setReviewNotes(
-                              (n) =>
-                                `${n}${n && !n.endsWith('\n') ? '\n' : ''}![${f.name}](${url})\n`,
-                            );
-                          }
-                          await load();
-                        } catch (e2) {
-                          setErr((e2 as Error).message);
-                        } finally {
-                          setBusy(false);
-                        }
-                      })();
-                    }}
-                  />
-                  <div class="review-btns">
-                    <button
-                      class="btn sm primary"
-                      data-test="review-accept"
-                      disabled={busy || !doneState}
-                      title={doneState ? 'Accept — move to Done' : 'no Done state in workflow'}
-                      onClick={() => void reviewMove(doneState)}
-                    >
-                      Accept
-                    </button>
-                    <button
-                      class="btn sm"
-                      data-test="review-rework"
-                      disabled={busy || !entryLaneState}
-                      title={
-                        entryLaneState
-                          ? `Rework — tag 'rework' and re-queue in ${entryLaneState.name}`
-                          : 'no entry-lane state'
-                      }
-                      onClick={() => void reworkAction()}
-                    >
-                      Rework
-                    </button>
-                    <button
-                      class="btn sm danger"
-                      data-test="review-discard"
-                      disabled={busy || !cancelledState}
-                      title={cancelledState ? 'Discard — move to Cancelled' : 'no Cancelled state'}
-                      onClick={() => void reviewMove(cancelledState)}
-                    >
-                      Discard
-                    </button>
-                  </div>
-                </div>
-              </>
-            )}
 
             <div class="hr" />
 
@@ -1348,7 +1386,7 @@ export function TicketModal(props: {
               class="btn primary sm"
               data-test="ticket-save"
               disabled={busy || !dirty}
-              onClick={save}
+              onClick={() => void save()}
             >
               {busy ? 'Saving…' : 'Save changes'}
             </button>
