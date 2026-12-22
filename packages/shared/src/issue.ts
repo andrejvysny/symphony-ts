@@ -162,12 +162,7 @@ export interface IssuePlan {
  * `queued` mirrors {@link PlanStatus} — parked in the plan queue until a planning slot frees.
  */
 export type OrderStatus =
-  | 'queued'
-  | 'ordering'
-  | 'awaiting_input'
-  | 'ready'
-  | 'approved'
-  | 'failed';
+  'queued' | 'ordering' | 'awaiting_input' | 'ready' | 'approved' | 'failed';
 
 /** A selected ticket snapshotted into an order run (so the review survives later ticket edits). */
 export interface OrderTicketRef {

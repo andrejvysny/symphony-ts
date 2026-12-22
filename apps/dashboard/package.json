@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@fastify/multipart": "^10.0.0",
-    "@fastify/static": "^9.1.3",
+    "@fastify/static": "^11.0.0",
     "@symphony/core": "workspace:*",
     "fastify": "^5.8.5"
   },

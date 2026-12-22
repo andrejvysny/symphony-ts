@@ -138,8 +138,7 @@ export function findProjectForCwd(
 }
 
 export type TicketProject =
-  | { ok: true; entry: ProjectEntry; how: 'flag' | 'cwd' | 'sole' }
-  | { ok: false; error: string };
+  { ok: true; entry: ProjectEntry; how: 'flag' | 'cwd' | 'sole' } | { ok: false; error: string };
 
 function idList(projects: readonly ProjectEntry[]): string {
   return projects.map((p) => p.project_id).join(', ');

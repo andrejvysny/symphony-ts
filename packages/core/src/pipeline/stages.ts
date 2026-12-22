@@ -186,13 +186,11 @@ export class StageRunner {
     const log = { stage: spec.step, subject: spec.identifier };
     this.host.logger.info(log, 'stage started');
     void work(stage)
-      .catch(
-        (e: unknown): StageFailure => ({
-          kind: 'failed',
-          error: e instanceof Error ? e.message : String(e),
-          retryable: true,
-        }),
-      )
+      .catch((e: unknown): StageFailure => ({
+        kind: 'failed',
+        error: e instanceof Error ? e.message : String(e),
+        retryable: true,
+      }))
       .then((result) =>
         this.host.enqueue(async () => {
           this.stages.delete(spec.key);

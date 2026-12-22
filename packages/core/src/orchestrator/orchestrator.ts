@@ -137,11 +137,9 @@ export class Orchestrator {
   private readonly workspaceManager: IWorkspaceManager;
   private readonly logger: Logger;
   private readonly reload:
-    | (() => { config: SymphonyConfig; promptBody: string } | null)
-    | undefined;
+    (() => { config: SymphonyConfig; promptBody: string } | null) | undefined;
   private readonly mcpConfigFactory:
-    | ((config: SymphonyConfig) => McpConfig | undefined)
-    | undefined;
+    ((config: SymphonyConfig) => McpConfig | undefined) | undefined;
   private readonly onFatal: ((err: unknown) => void) | undefined;
   private readonly now: () => number;
   /** The concurrency budget this orchestrator admits runs against (shared or self-owned). */

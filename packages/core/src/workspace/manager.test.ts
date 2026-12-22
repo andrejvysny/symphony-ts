@@ -2,7 +2,8 @@ import { execa } from 'execa';
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { noopLogger } from '../observability/logger.js';
 import { makeIssue } from '../test-support.js';
 import { WorkspaceManager } from './manager.js';
 
@@ -35,6 +36,7 @@ describe('WorkspaceManager (real git worktrees)', () => {
   }, 30_000);
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await rm(tmp, { recursive: true, force: true });
   });
 
@@ -152,5 +154,53 @@ describe('WorkspaceManager (real git worktrees)', () => {
       base: 'main',
     });
     expect(await wm.treeState(b.ws.path)).toEqual(before);
+  }, 30_000);
+
+  it("passes the operator's git identity and ssh command through to git", async () => {
+    const wm = new WorkspaceManager(
+      { root, repo, branch_prefix: 'symphony/', mode: 'worktree', merge_on_accept: true },
+      { timeout_ms: 60_000 },
+    );
+    await wm.init();
+    const issue = makeIssue({ id: '1', identifier: 'MT-1' });
+    const ws = await wm.createForIssue(issue);
+    await writeFile(path.join(ws.path, 'one.txt'), 'one\n');
+    await execa('git', ['add', '.'], { cwd: ws.path });
+    await execa('git', ['-c', 'user.name=T', '-c', 'user.email=t@e', 'commit', '-m', 'one'], {
+      cwd: ws.path,
+    });
+    vi.stubEnv('GIT_AUTHOR_NAME', 'Operator');
+    expect(await wm.integrate(issue)).toEqual({ merged: true });
+    const shared = path.join(root, '.repo');
+    const author = await execa('git', ['log', '-1', '--format=%an', 'main'], { cwd: shared });
+    expect(author.stdout).toBe('Operator');
+
+    const marker = path.join(tmp, 'ssh-called');
+    vi.stubEnv('GIT_SSH_COMMAND', `touch '${marker}'; false`);
+    await execa('git', ['remote', 'set-url', 'origin', 'ssh://git@invalid.test/r.git'], {
+      cwd: shared,
+    });
+    expect(await wm.syncBase()).toContain('cannot fetch the source repository');
+    expect(await pathExists(marker)).toBe(true);
+  }, 30_000);
+
+  it('warns, but still starts, when an existing clone cannot be fetched', async () => {
+    const warn = vi.fn();
+    const open = () =>
+      new WorkspaceManager(
+        { root, repo, branch_prefix: 'symphony/', mode: 'worktree', merge_on_accept: true },
+        { timeout_ms: 60_000 },
+        { ...noopLogger, warn },
+      );
+    await open().init();
+    await open().init();
+    expect(warn).not.toHaveBeenCalled();
+
+    await rm(repo, { recursive: true, force: true });
+    const wm = open();
+    await wm.init();
+    expect(warn).toHaveBeenCalledOnce();
+    const ws = await wm.createForIssue(makeIssue({ id: '1', identifier: 'MT-1' }));
+    expect(ws.created).toBe(true);
   }, 30_000);
 });

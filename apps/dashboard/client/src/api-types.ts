@@ -92,12 +92,7 @@ export interface PlanDTO {
 
 /** Lifecycle of a Sequence ordering run (mirrors @symphony/shared OrderStatus). */
 export type OrderStatus =
-  | 'queued'
-  | 'ordering'
-  | 'awaiting_input'
-  | 'ready'
-  | 'approved'
-  | 'failed';
+  'queued' | 'ordering' | 'awaiting_input' | 'ready' | 'approved' | 'failed';
 
 /** A selected ticket snapshotted into an order run. */
 export interface OrderTicketRefDTO {

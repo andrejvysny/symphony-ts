@@ -6,12 +6,35 @@ import { simpleGit, type SimpleGit } from 'simple-git';
 const SHARED_DIR_NAME = '.repo';
 
 /**
+ * simple-git strips every GIT_* and askpass variable from git's environment unless it is named here.
+ * These are how an operator gives git its credentials, configuration and identity. Repository
+ * overrides (GIT_DIR, GIT_WORK_TREE, ...) stay stripped: they would redirect our commands.
+ */
+const PASSED_GIT_ENV = [
+  'GIT_SSH',
+  'GIT_SSH_COMMAND',
+  'GIT_SSH_VARIANT',
+  'GIT_ASKPASS',
+  'SSH_ASKPASS',
+  'GIT_TERMINAL_PROMPT',
+  'GIT_SSL_CAINFO',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_SYSTEM',
+  'GIT_CONFIG_NOSYSTEM',
+  'GIT_AUTHOR_NAME',
+  'GIT_AUTHOR_EMAIL',
+  'GIT_COMMITTER_NAME',
+  'GIT_COMMITTER_EMAIL',
+];
+
+/**
  * simple-git only rejects when a failed command wrote to stderr, but `git merge` reports conflicts on
  * stdout: a conflicted merge would resolve as if it had succeeded. Any non-zero exit is an error here.
  */
 function openGit(dir?: string): SimpleGit {
   return simpleGit({
     ...(dir !== undefined ? { baseDir: dir } : {}),
+    allowEnvironment: PASSED_GIT_ENV,
     errors(error, result) {
       if (error || result.exitCode === 0) return error;
       const output = Buffer.concat([...result.stdErr, ...result.stdOut])
@@ -53,8 +76,15 @@ export interface SharedRepo {
   defaultBranch: string;
 }
 
-/** Clone `repo` into <root>/.repo once; fetch on subsequent boots. */
-export async function ensureSharedClone(repo: string, root: string): Promise<SharedRepo> {
+/**
+ * Clone `repo` into <root>/.repo once; fetch on subsequent boots. A failed fetch is not fatal (we may
+ * be offline) but leaves the clone stale, so it is reported through `onFetchError`.
+ */
+export async function ensureSharedClone(
+  repo: string,
+  root: string,
+  onFetchError?: (reason: string) => void,
+): Promise<SharedRepo> {
   await mkdir(root, { recursive: true });
   const dir = path.join(root, SHARED_DIR_NAME);
   return withLock(dir, async () => {
@@ -63,8 +93,8 @@ export async function ensureSharedClone(repo: string, root: string): Promise<Sha
     } else {
       try {
         await openGit(dir).fetch(['--all', '--prune']);
-      } catch {
-        /* offline / local repo without reachable remote — proceed with what we have */
+      } catch (e) {
+        onFetchError?.((e as Error).message.trim());
       }
     }
     const git = openGit(dir);
