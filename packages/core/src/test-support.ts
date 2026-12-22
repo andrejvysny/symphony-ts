@@ -46,6 +46,8 @@ export function testConfig(overrides: Record<string, unknown> = {}): SymphonyCon
       persist_run_log: false,
       ...((overrides['agent'] as object) ?? {}),
     },
+    ...(overrides['pipeline'] ? { pipeline: overrides['pipeline'] } : {}),
+    ...(overrides['factory'] ? { factory: overrides['factory'] } : {}),
     polling: { interval_ms: 1000, ...((overrides['polling'] as object) ?? {}) },
   };
   return resolveConfig(parseConfig(raw), '/tmp');

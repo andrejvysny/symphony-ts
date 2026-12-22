@@ -15,6 +15,7 @@ const HOST_ERROR_CODES = new Set([
   'repo_conflict',
   'key_conflict',
   'project_open',
+  'project_not_open',
 ]);
 
 /**

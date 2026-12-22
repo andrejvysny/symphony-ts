@@ -56,8 +56,8 @@ it('merges parallel tickets only once they work together, and delivers a branch'
     agent: { max_turns: 1 },
   });
   // Fails when the numbers in n-*.txt add up to more than 10: a conflict git cannot see.
-  Object.assign(config.factory, {
-    verify_command:
+  Object.assign(config.pipeline, {
+    check_command:
       's=0; for f in n-*.txt; do [ -e "$f" ] && s=$((s + $(cat "$f"))); done; echo "sum $s"; [ "$s" -le 10 ]',
   });
   const tracker = new FileTracker({
@@ -76,6 +76,7 @@ it('merges parallel tickets only once they work together, and delivers a branch'
   await wm.init();
 
   const prompts = new Map<string, string[]>();
+  const resolved: string[] = [];
   let bothStarted = 0;
   const backend: CodingAgentBackend = {
     kind: 'claude-sdk',
@@ -83,7 +84,7 @@ it('merges parallel tickets only once they work together, and delivers a branch'
       const at = new Date(0).toISOString();
       const ref = opts.issueRef!;
       yield { type: 'session_started', sessionId: 's', at };
-      const tool = orchestrator.factory.stageToolForTest(ref.id);
+      const tool = orchestrator.stages.get(ref.id)?.tool;
       const requirements = [{ requirementId: 'R1', status: 'met' as const, evidence: 'ran' }];
       if (tool?.stage === 'plan')
         await tool.submit({
@@ -99,9 +100,19 @@ it('merges parallel tickets only once they work together, and delivers a branch'
           blockingIssues: [],
           summary: '',
         });
+      else if (tool?.stage === 'review') await tool.submit({ findings: [], summary: 'ok' });
       else if (tool?.stage === 'audit')
         await tool.submit({ requirements, followUps: [], summary: '' });
-      else {
+      else if (ref.id.startsWith('check:')) {
+        resolved.push(opts.prompt);
+        await execa('git', ['merge', 'main'], { cwd: opts.cwd, reject: false });
+        await writeFile(path.join(opts.cwd, 'list.txt'), 'base\none\ntwo\n');
+        await git(opts.cwd, 'add', '.');
+        await git(
+          opts.cwd,
+          ...['-c', 'user.name=A', '-c', 'user.email=a@example.com', 'commit', '-m', 'resolve'],
+        );
+      } else {
         const seen = [...(prompts.get(ref.title) ?? []), opts.prompt];
         prompts.set(ref.title, seen);
         const inWs = (f: string) => path.join(opts.cwd, f);
@@ -110,9 +121,6 @@ it('merges parallel tickets only once they work together, and delivers a branch'
           while (bothStarted < 2) await new Promise((r) => setTimeout(r, 5));
           await writeFile(inWs(`n-${ref.title}.txt`), '7');
           await writeFile(inWs('list.txt'), `base\n${ref.title}\n`);
-        } else if (opts.prompt.includes('cannot be integrated')) {
-          await execa('git', ['merge', 'main'], { cwd: opts.cwd, reject: false });
-          await writeFile(inWs('list.txt'), 'base\none\ntwo\n');
         } else {
           await writeFile(inWs(`n-${ref.title}.txt`), '3');
         }
@@ -153,12 +161,14 @@ it('merges parallel tickets only once they work together, and delivers a branch'
     await new Promise((r) => setTimeout(r, 20));
   }
 
-  // The later ticket was sent back twice: git's conflict first, then the one only the gate can see.
+  // The later ticket conflicted twice: git's conflict went to the resolver, and the one only the
+  // check can see went back to the implementer.
+  expect(resolved).toHaveLength(1);
+  expect(resolved[0]).toContain('conflicts with "main" in list.txt');
   const rework = [...prompts.values()].filter((p) => p.length > 1);
   expect(rework).toHaveLength(1);
-  expect(rework[0]).toHaveLength(3);
-  expect(rework[0]![1]).toContain('conflicts with "main" in list.txt');
-  expect(rework[0]![2]).toContain('sum 14');
+  expect(rework[0]).toHaveLength(2);
+  expect(rework[0]![1]).toContain('sum 14');
 
   const branch = run().deliveredBranch!;
   expect(await git(repo, 'show', `${branch}:list.txt`)).toBe('base\none\ntwo');

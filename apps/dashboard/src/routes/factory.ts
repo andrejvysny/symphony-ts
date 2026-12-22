@@ -6,7 +6,6 @@
 import type { DashboardHost, FactoryAction } from '@symphony/core';
 import type { FastifyInstance, RouteGenericInterface } from 'fastify';
 import { PROJECT_PREFIX as P, scopedRouter, type ProjectParams } from '../lib/project-scope.js';
-import { sseStream } from '../lib/sse.js';
 import { attempt, errorBody } from '../lib/validate.js';
 
 interface StartRoute extends RouteGenericInterface {
@@ -16,10 +15,6 @@ interface StartRoute extends RouteGenericInterface {
 interface RunRoute extends RouteGenericInterface {
   Params: ProjectParams & { runId: string };
 }
-interface LogRoute extends RouteGenericInterface {
-  Params: ProjectParams & { stage: string };
-}
-
 const ACTIONS: readonly FactoryAction[] = ['approve', 'pause', 'resume', 'cancel'];
 
 export function registerFactoryRoutes(app: FastifyInstance, host: DashboardHost): void {
@@ -63,10 +58,4 @@ export function registerFactoryRoutes(app: FastifyInstance, host: DashboardHost)
         return reply.code(r.ok ? 200 : 409).send(r);
       }),
     );
-
-  /** Live log (SSE) of one planner / verifier / auditor session. */
-  scoped.get<LogRoute>(`${P}/factory-stages/:stage/logs`, (source, req, reply) => {
-    sseStream(req, reply, (sse) => source.subscribeLogs(req.params.stage, (ev) => sse.data(ev)));
-    return reply;
-  });
 }

@@ -13,6 +13,7 @@ import path from 'node:path';
 import { listProjectKeys, scaffoldProject, seedStates } from '@symphony/tracker';
 import type { ProjectEntry } from '../config/schema.js';
 import type { SymphonyConfig } from '../config/resolve.js';
+import { isBuiltinAgent } from '../pipeline/agents.js';
 import type { ProjectHost } from '../host/project-host.js';
 import { ProjectHostError } from '../host/project-host.js';
 import type { WorkflowStore } from '../workflow/store.js';
@@ -265,6 +266,47 @@ export async function updateProject(
   if (dev && input.dev_server !== undefined && dev.isRunning()) await dev.stop();
   if (runtime && needsReopen(entry, input)) await deps.projectHost.reopen(projectId);
   return projectRow(deps, projectId);
+}
+
+/** RFC 7386: objects merge, null removes, anything else replaces. */
+function mergePatch(target: unknown, patch: Record<string, unknown>): Record<string, unknown> {
+  const isObject = (v: unknown): v is Record<string, unknown> =>
+    typeof v === 'object' && v !== null && !Array.isArray(v);
+  const out = isObject(target) ? { ...target } : {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) delete out[k];
+    else out[k] = isObject(v) ? mergePatch(out[k], v) : v;
+  }
+  return out;
+}
+
+/**
+ * Change an open project's pipeline settings (a JSON merge patch). They land in its registry entry;
+ * a project that has none, because a single WORKFLOW.md was loaded, keeps them in that file.
+ */
+export async function updatePipeline(
+  deps: ProjectOpsDeps,
+  projectId: string,
+  patch: Record<string, unknown>,
+): Promise<void> {
+  const runtime = deps.projectHost.get(projectId);
+  if (!runtime) throw new ProjectHostError('project_not_open', `project ${projectId} is not open`);
+  const known = runtime.config().pipeline.agents;
+  const agents = (patch['agents'] ?? {}) as Record<string, Record<string, unknown> | null>;
+  for (const [id, a] of Object.entries(agents))
+    if (a && !isBuiltinAgent(id) && (known[id] ? a['instructions'] === null : !a['instructions']))
+      throw new Error(`the reviewer "${id}" needs instructions`);
+  const mutate = (raw: Record<string, unknown>): void => {
+    const list = Array.isArray(raw['projects'])
+      ? (raw['projects'] as Array<Record<string, unknown>>)
+      : [];
+    const target = list.find((p) => p['project_id'] === projectId) ?? raw;
+    target['pipeline'] = mergePatch(target['pipeline'], patch);
+  };
+  deps.store.composeConfig(mutate); // validate before anything is written
+  await deps.projectHost.persistGlobal(mutate);
+  await deps.projectHost.refreshAll();
+  await runtime.orchestrator.applyConfig();
 }
 
 /**

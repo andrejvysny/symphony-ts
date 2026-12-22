@@ -42,6 +42,8 @@ import {
 import type { SymphonyConfig } from '../config/resolve.js';
 import { FactoryController } from '../factory/controller.js';
 import { isCancelState } from '../factory/tickets.js';
+import { TicketPipeline } from '../pipeline/controller.js';
+import { StageRunner, type Stage, type StageHost } from '../pipeline/stages.js';
 import { dispatchPreflight } from '../config/validate.js';
 import {
   createSlotBudget,
@@ -178,6 +180,8 @@ export class Orchestrator {
   private usageLimitedUntil = 0;
   /** Spec → verified code. Drives tickets through this orchestrator; see {@link FactoryController}. */
   readonly factory: FactoryController;
+  readonly pipeline: TicketPipeline;
+  readonly stages: StageRunner;
   /** One-time agent-binary detection result (populated at start). */
   private detection: { found: boolean; binary: string } | undefined;
 
@@ -210,10 +214,8 @@ export class Orchestrator {
         { resolveAttachmentPath: this.resolveAttachmentPath },
       );
     this.mcpConfig = deps.mcpConfig;
-    this.factory = new FactoryController({
-      tracker: this.tracker,
+    const stageHost: StageHost = {
       backend: this.backend,
-      workspaceManager: this.workspaceManager,
       logger: this.logger,
       now: this.now,
       config: () => this.config,
@@ -222,12 +224,30 @@ export class Orchestrator {
       acquireSlot: () => this.tryAcquirePlanSlot(),
       onAgentEvent: (entry, ev) => this.onAgentEvent(entry, ev),
       waitForUsageReset: (at) => this.waitForUsageReset(at),
-      isTracked: (id) =>
+    };
+    const ticketHost = {
+      ...stageHost,
+      tracker: this.tracker,
+      workspaceManager: this.workspaceManager,
+      isTracked: (id: string) =>
         this.state.running.has(id) || this.state.claimed.has(id) || this.state.blocked.has(id),
-      block: (issue, reason) => this.block(issue, reason),
-      finalize: (issue, state) => this.finalizeTerminal(issue, state),
-      mergeFailure: (id) => this.mergeFailures.get(id)?.reason,
-    });
+      finalize: (issue: NormalizedIssue, state: string) => this.finalizeTerminal(issue, state),
+    };
+    this.stages = new StageRunner(stageHost);
+    this.factory = new FactoryController(
+      { ...ticketHost, mergeFailure: (id) => this.mergeFailures.get(id)?.reason },
+      this.stages,
+    );
+    this.pipeline = new TicketPipeline(
+      {
+        ...ticketHost,
+        block: (issue, reason) => this.block(issue, reason),
+        suspended: (issue) => this.factory.suspends(issue),
+        autoAccept: (issue) =>
+          issue.factory ? this.config.factory.auto_accept : this.config.pipeline.auto_accept,
+      },
+      this.stages,
+    );
   }
 
   /** This project's tracker — the dashboard reads through this. */
@@ -261,7 +281,7 @@ export class Orchestrator {
       demand: (kind) =>
         kind === 'impl'
           ? this.state.deferredImplDemand
-          : this.state.pendingPlans.length + (this.factory.wantsSlot() ? 1 : 0),
+          : this.state.pendingPlans.length + (this.stages.wantsSlot() ? 1 : 0),
       onSlotFreed: () => this.scheduleTick(0),
     };
   }
@@ -516,7 +536,8 @@ export class Orchestrator {
     for (const entry of this.state.running.values()) entry.abort.abort();
     for (const entry of this.state.planRuns.values()) entry.run.abort.abort();
     for (const entry of this.state.orderRuns.values()) entry.run.abort.abort();
-    this.factory.stop();
+    this.stages.stop();
+    await this.pipeline.previews.stopAll();
     this.rejectAllPendingAsks('orchestrator stopping');
     // Persist the final in-flight token usage before draining. The aborted workers' exit handlers are
     // enqueued asynchronously and typically land AFTER this drain (then the CLI calls process.exit),
@@ -558,7 +579,7 @@ export class Orchestrator {
       this.state.running.size +
       this.state.planRuns.size +
       this.state.orderRuns.size +
-      this.factory.stageCount()
+      this.stages.count()
     );
   }
 
@@ -593,6 +614,8 @@ export class Orchestrator {
 
   /** Stop a running session and hold the issue back from re-dispatch. */
   async terminate(issueId: string): Promise<{ terminated: boolean }> {
+    const stage = this.stages.get(issueId);
+    if (stage) return this.terminateStage(stage);
     return this.enqueue(async () => {
       this.paused.add(issueId);
       await this.markHeld(issueId, 'paused', 'operator terminated');
@@ -602,8 +625,10 @@ export class Orchestrator {
         this.state.retryAttempts.delete(issueId);
         this.state.claimed.delete(issueId);
       }
+      const judged = this.stages.live(new Set([issueId])).length > 0;
+      if (judged) await this.pipeline.drop(issueId);
       const entry = this.state.running.get(issueId);
-      if (!entry) return { terminated: false };
+      if (!entry) return { terminated: judged };
       this.stopIntents.set(issueId, 'manual');
       // Abort propagates to the backend, which owns tmux kill-session (agent-neutral).
       entry.abort.abort();
@@ -615,9 +640,18 @@ export class Orchestrator {
     });
   }
 
+  /** Stop one of the pipeline's agents, in a way that does not start it again on the next poll. */
+  private async terminateStage(stage: Stage): Promise<{ terminated: boolean }> {
+    if (this.pipeline.skip(stage.key)) return { terminated: true };
+    if (stage.issueId !== null) return this.terminate(stage.issueId);
+    await this.factory.pause(stage.subject);
+    stage.entry.abort.abort();
+    return { terminated: true };
+  }
+
   /** Terminate every running session. */
   async terminateAll(): Promise<{ terminated: number }> {
-    const ids = [...this.state.running.keys()];
+    const ids = [...this.state.running.keys(), ...this.stages.all().map((s) => s.key)];
     let n = 0;
     for (const id of ids) {
       const r = await this.terminate(id);
@@ -1865,7 +1899,7 @@ export class Orchestrator {
       this.state.running.get(issueId) ??
       this.state.planRuns.get(issueId)?.run ??
       this.state.orderRuns.get(issueId)?.run ??
-      this.factory.stageEntry(issueId);
+      this.stages.get(issueId)?.entry;
     if (entry) for (const ev of entry.eventBuffer) cb(ev);
     let set = this.logSubscribers.get(issueId);
     if (!set) {
@@ -1906,43 +1940,55 @@ export class Orchestrator {
       this.state.running.get(issueId) ??
       this.state.planRuns.get(issueId)?.run ??
       this.state.orderRuns.get(issueId)?.run ??
-      this.factory.stageEntry(issueId);
+      this.stages.get(issueId)?.entry;
     return entry?.eventBuffer.slice() ?? [];
   }
 
   /** List currently-running sessions for the dashboard. */
   listSessions(): SessionInfo[] {
-    return [...this.state.running.values()].map((e) => {
-      const todos = latestTodos(e.eventBuffer);
-      return {
-        issue_id: e.issue.id,
-        issue_identifier: e.identifier,
-        state: e.issue.state,
-        session_id: e.sessionId,
-        tmux_session: e.tmuxSession,
-        pid: e.pid,
-        backend: this.backend.kind,
-        started_at: new Date(e.startedAt).toISOString(),
-        last_event: e.lastEvent,
-        last_event_at: e.lastEventAt !== null ? new Date(e.lastEventAt).toISOString() : null,
-        last_action: lastActionLabel(e.eventBuffer),
-        turn_count: e.turnCount,
-        continuation_count: this.state.continuations.get(e.issue.id) ?? 0,
-        workspace_path: e.workspacePath,
-        tokens: {
-          input_tokens: e.tokens.inputTokens,
-          output_tokens: e.tokens.outputTokens,
-          total_tokens: e.tokens.totalTokens,
-          cache_read_tokens: e.tokens.cacheReadTokens,
-          cache_creation_tokens: e.tokens.cacheCreationTokens,
-          cost_usd: e.tokens.costUsd,
-        },
-        todos,
-        todo_progress: todos
-          ? { done: todos.filter((t) => t.status === 'completed').length, total: todos.length }
-          : null,
-      };
-    });
+    const stages = this.stages.all().map((s) => ({
+      ...this.sessionInfo(s.entry, s.step),
+      issue_id: s.key,
+      subject_issue_id: s.issueId,
+    }));
+    return [
+      ...[...this.state.running.values()].map((e) => this.sessionInfo(e, 'implementer')),
+      ...stages,
+    ];
+  }
+
+  private sessionInfo(e: RunningEntry, role: string): SessionInfo {
+    const todos = latestTodos(e.eventBuffer);
+    return {
+      issue_id: e.issue.id,
+      subject_issue_id: e.issue.id,
+      role,
+      issue_identifier: e.identifier,
+      state: e.issue.state,
+      session_id: e.sessionId,
+      tmux_session: e.tmuxSession,
+      pid: e.pid,
+      backend: this.backend.kind,
+      started_at: new Date(e.startedAt).toISOString(),
+      last_event: e.lastEvent,
+      last_event_at: e.lastEventAt !== null ? new Date(e.lastEventAt).toISOString() : null,
+      last_action: lastActionLabel(e.eventBuffer),
+      turn_count: e.turnCount,
+      continuation_count: this.state.continuations.get(e.issue.id) ?? 0,
+      workspace_path: e.workspacePath,
+      tokens: {
+        input_tokens: e.tokens.inputTokens,
+        output_tokens: e.tokens.outputTokens,
+        total_tokens: e.tokens.totalTokens,
+        cache_read_tokens: e.tokens.cacheReadTokens,
+        cache_creation_tokens: e.tokens.cacheCreationTokens,
+        cost_usd: e.tokens.costUsd,
+      },
+      todos,
+      todo_progress: todos
+        ? { done: todos.filter((t) => t.status === 'completed').length, total: todos.length }
+        : null,
+    };
   }
 
   /** Static run-wide constants the dashboard renders (capacity, caps, backend). */
@@ -2022,13 +2068,21 @@ export class Orchestrator {
       // before implementation so (in single_dir) queued plans run in the gap a finished impl leaves,
       // and the next impl waits until they finish (localImplCapacity is 0 while plans are queued/live).
       await this.drainPlanQueue();
+      this.stages.beginTick();
+      // The factory looks last: a ticket the pipeline just held may stop its whole run.
+      if (supportsBoard(this.tracker))
+        await this.pipeline.tick(await this.tracker.fetchAllIssues());
       await this.factory.tick();
 
       // Gate order matters: reject the ticket on the per-state caps/holds FIRST, so a ticket that
       // isn't dispatchable here never consumes a slot another project could have used. Only then take
       // the slot — synchronously, before dispatch()'s first await, so the acquire is atomic.
       this.state.deferredImplDemand = 0;
-      for (const issue of sortForDispatch(candidates)) {
+      // Rework goes first: finishing beats starting, and in single_dir the next ticket would build on
+      // work that was rejected.
+      const reworked = (i: NormalizedIssue): number => (i.pipeline?.findings ? 0 : 1);
+      const queue = sortForDispatch(candidates).sort((a, b) => reworked(a) - reworked(b));
+      for (const issue of queue) {
         if (!this.shouldDispatch(issue)) continue;
         const lease = this.tryAcquireImplSlot();
         if (!lease) {
@@ -2041,6 +2095,12 @@ export class Orchestrator {
     } finally {
       this.state.pollCheckInProgress = false;
     }
+  }
+
+  /** Pick up a changed configuration now instead of at the next poll. */
+  async applyConfig(): Promise<void> {
+    await this.enqueue(async () => this.refreshConfig());
+    this.scheduleTick(0);
   }
 
   private refreshConfig(): void {
@@ -2134,7 +2194,7 @@ export class Orchestrator {
         this.state.planRuns.size > 0 ||
         this.state.orderRuns.size > 0 ||
         this.state.pendingPlans.length > 0 ||
-        this.factory.needsRepo();
+        this.stages.needsRepo();
       return this.state.running.size > 0 || planBusy ? 0 : 1;
     }
     const cap = Math.min(this.config.agent.max_concurrent_agents, this.slots.impl.capacity());
@@ -2162,8 +2222,7 @@ export class Orchestrator {
   private localPlanCapacity(): number {
     if (this.config.workspace.mode === 'single_dir' && this.state.running.size > 0) return 0;
     const cap = Math.min(this.config.agent.max_concurrent_plans, this.slots.plan.capacity());
-    const running =
-      this.state.planRuns.size + this.state.orderRuns.size + this.factory.stageCount();
+    const running = this.state.planRuns.size + this.state.orderRuns.size + this.stages.count();
     return Math.max(cap - running, 0);
   }
 
@@ -2387,6 +2446,7 @@ export class Orchestrator {
     // From here on we await: a throw before the worker is launched would strand the running entry
     // (and with it the global slot), so unwind it explicitly and re-raise.
     try {
+      await this.pipeline.enroll(issue);
       if (attempt === 0) await this.markInProgressOnPickup(issue, entry);
       // Starting a run invalidates any prior persisted resume checkpoint; a later rememberResume
       // writes a fresh one if the task parks again with progress.
@@ -2935,6 +2995,7 @@ export class Orchestrator {
     // A terminal ticket is no longer a dispatch candidate — drop any stale hold / resume marker.
     if (issue.held !== undefined) await this.clearHeld(issue.id);
     if (issue.resume !== undefined) await this.persistResume(issue.id, null);
+    await this.pipeline.drop(issue.id);
     let stateName = terminalStateName;
     if (stateName === undefined) {
       const refs = await this.tracker.fetchIssueStatesByIds([issue.id]).catch(() => []);
@@ -2971,6 +3032,10 @@ export class Orchestrator {
       if (res.merged) log.info({}, 'merged issue branch into base on accept');
     }
     await this.workspaceManager.cleanup(issue).catch(() => undefined);
+    const { mode, merge_on_accept } = this.config.workspace;
+    const integrated = mode === 'single_dir' || merge_on_accept;
+    if (integrated && stateName !== undefined && !isCancelState(stateName))
+      await this.pipeline.merged(issue.id);
   }
 
   /**
@@ -3078,7 +3143,12 @@ export class Orchestrator {
 export type OrchestratorSnapshot = ReturnType<Orchestrator['snapshot']>;
 
 export interface SessionInfo {
+  /** Addresses the session (log, stop): the ticket's id, or the stage key of a pipeline agent. */
   issue_id: string;
+  /** The ticket it works on; null for a factory run's planner and auditor. */
+  subject_issue_id: string | null;
+  /** Which agent it is: `implementer`, a pipeline agent, or a step that runs a command. */
+  role: string;
   issue_identifier: string;
   state: string;
   session_id: string | null;

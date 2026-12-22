@@ -5,6 +5,7 @@ import type {
   Hold,
   IssueComplexity,
   IssueFactory,
+  IssuePipeline,
   IssuePlan,
   IssueStateRef,
   IssueUsage,
@@ -72,6 +73,7 @@ export interface CreateIssueInput {
   model?: string;
   effort?: AgentEffort;
   complexity?: IssueComplexity;
+  labels?: string[];
   /** Factory metadata (tickets created from a spec). */
   factory?: IssueFactory;
 }
@@ -144,6 +146,8 @@ export interface IssuePatch {
   resume?: ResumeCheckpoint | null;
   /** Factory metadata (full replacement). Factory-controller-written. */
   factory?: IssueFactory;
+  /** Checks and reviews (full replacement). Pipeline-written. */
+  pipeline?: IssuePipeline;
 }
 
 export interface UploadInput {

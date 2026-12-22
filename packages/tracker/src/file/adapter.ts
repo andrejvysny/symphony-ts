@@ -5,6 +5,7 @@ import type {
   NormalizedIssue,
   FactoryRun,
   IssueFactory,
+  IssuePipeline,
   OrderRun,
 } from '@symphony/shared';
 import { COMPLEXITY_ORDER } from '@symphony/shared';
@@ -183,6 +184,7 @@ export class FileTracker
       ...(s.held !== undefined ? { held: s.held } : {}),
       ...(s.resume !== undefined ? { resume: s.resume } : {}),
       ...(s.factory !== undefined ? { factory: s.factory as IssueFactory } : {}),
+      ...(s.pipeline !== undefined ? { pipeline: s.pipeline as IssuePipeline } : {}),
     };
   }
 
@@ -317,6 +319,7 @@ export class FileTracker
       }
       // Factory metadata is controller-written — persist silently.
       if (patch.factory !== undefined) next.factory = patch.factory;
+      if (patch.pipeline !== undefined) next.pipeline = patch.pipeline;
       // rank/blockedBy are Sequence-written dispatch metadata — persist silently (no activity spam
       // across a sequenced batch). null rank clears back to unranked.
       if (patch.rank !== undefined) {
@@ -404,7 +407,7 @@ export class FileTracker
       state: input.stateName ?? input.stateId ?? 'Todo',
       branchName: null,
       url: null,
-      labels: [],
+      labels: input.labels?.map((l) => l.toLowerCase()) ?? [],
       blockedBy: [],
       createdAt: ts,
       updatedAt: ts,

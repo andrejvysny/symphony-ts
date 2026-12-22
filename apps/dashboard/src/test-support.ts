@@ -151,6 +151,8 @@ export function fakeProjectSource(projectId: string, identifier = 'MT-1'): Proje
             createdAt: null,
             updatedAt: null,
             plan_status: null,
+            held: null,
+            pipeline: null,
           },
         ],
         Done: [],
@@ -173,6 +175,8 @@ export function fakeProjectSource(projectId: string, identifier = 'MT-1'): Proje
     listSessions: () => [
       {
         issue_id: 'r1',
+        subject_issue_id: 'r1',
+        role: 'implementer',
         issue_identifier: identifier,
         state: 'In Progress',
         session_id: 's1',
@@ -215,6 +219,9 @@ export function fakeProjectSource(projectId: string, identifier = 'MT-1'): Proje
     getFactory: vi.fn().mockResolvedValue(null),
     startFactory: vi.fn().mockResolvedValue({ ok: true, run: { runId: 'f1' } }),
     factoryAction: vi.fn().mockResolvedValue({ ok: false, error: 'not now' }),
+    pipeline: vi.fn().mockResolvedValue({ unavailable: null, agents: [], live: [] }),
+    startPreview: vi.fn().mockResolvedValue({ ok: true, url: 'http://localhost:4100' }),
+    stopPreview: vi.fn().mockResolvedValue({ stopped: true }),
     startOrder: vi.fn().mockResolvedValue({ started: true, runId: 'run-1' }),
     getOrder: vi.fn().mockResolvedValue(null),
     listOrders: vi.fn().mockResolvedValue([]),
@@ -333,6 +340,7 @@ export function fakeHost(opts: FakeHostOptions = {}): FakeHost {
       workspace: { branch_prefix: 'symphony/', mode: 'single_dir', merge_on_accept: true },
       plan: { qa_mode: 'live' },
     }),
+    updatePipeline: vi.fn().mockResolvedValue(undefined),
     updateSettings: vi.fn().mockResolvedValue(undefined),
     getUsageLimits: vi.fn().mockResolvedValue({
       available: true,

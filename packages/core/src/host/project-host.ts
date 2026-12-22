@@ -26,7 +26,12 @@ import { createSlotBudget, type SlotBudget, type SlotPoolStats } from './slot-po
 /** A host-level lifecycle failure with a stable, machine-readable code. */
 export class ProjectHostError extends Error {
   constructor(
-    readonly code: 'not_registered' | 'repo_conflict' | 'key_conflict' | 'project_open',
+    readonly code:
+      | 'not_registered'
+      | 'repo_conflict'
+      | 'key_conflict'
+      | 'project_open'
+      | 'project_not_open',
     message: string,
   ) {
     super(message);

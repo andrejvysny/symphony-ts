@@ -11,6 +11,12 @@ export interface VerdictSubmission {
   summary: string;
 }
 
+/** A specialised reviewer's report. Only blocking findings stop a merge. */
+export interface ReviewSubmission {
+  findings: Array<{ severity: 'blocking' | 'advisory'; title: string; detail: string }>;
+  summary: string;
+}
+
 /** The auditor's judgement of the whole specification, plus tickets that close the gaps. */
 export interface AuditSubmission {
   requirements: Array<{ requirementId: string; status: RequirementStatus; evidence: string }>;
@@ -39,6 +45,7 @@ export const GATE_REQUIREMENT = 'GATE';
 export type FactoryToolDeps =
   | { stage: 'plan'; submit: (s: FactoryPlan) => Promise<{ ok: boolean; text: string }> }
   | { stage: 'verify'; submit: (s: VerdictSubmission) => Promise<{ ok: boolean; text: string }> }
+  | { stage: 'review'; submit: (s: ReviewSubmission) => Promise<{ ok: boolean; text: string }> }
   | { stage: 'audit'; submit: (s: AuditSubmission) => Promise<{ ok: boolean; text: string }> };
 
 const ticketSchema = z.object({
@@ -117,24 +124,50 @@ export function buildFactorySdkMcpServer(deps: FactoryToolDeps): Record<string, 
               async (args) => reply(await deps.submit(args as VerdictSubmission)),
             ),
           ]
-        : [
-            tool(
-              'symphony_submit_audit',
-              'Submit the audit: a status with evidence for every requirement, and follow-up tickets that close every gap. If the call returns an error, correct it and call again. After it is accepted, stop.',
-              {
-                requirements: z.array(
-                  z.object({
-                    requirementId: z.string(),
-                    status: z.enum(['met', 'partial', 'unmet']),
-                    evidence: z.string(),
-                  }),
-                ),
-                followUps: z.array(ticketSchema).default([]),
-                summary: z.string(),
-              },
-              async (args) => reply(await deps.submit(args as AuditSubmission)),
-            ),
-          ];
+        : deps.stage === 'review'
+          ? [
+              tool(
+                'symphony_submit_review',
+                'Submit your report. If the call returns an error, correct it and call again. After it is accepted, stop.',
+                {
+                  findings: z
+                    .array(
+                      z.object({
+                        severity: z
+                          .enum(['blocking', 'advisory'])
+                          .describe('blocking: must be fixed first. advisory: worth knowing.'),
+                        title: z.string().describe('The problem in one line.'),
+                        detail: z
+                          .string()
+                          .describe(
+                            'file:line, how to observe it, why it matters, and what would fix it.',
+                          ),
+                      }),
+                    )
+                    .default([]),
+                  summary: z.string().describe('What you examined and your conclusion.'),
+                },
+                async (args) => reply(await deps.submit(args as ReviewSubmission)),
+              ),
+            ]
+          : [
+              tool(
+                'symphony_submit_audit',
+                'Submit the audit: a status with evidence for every requirement, and follow-up tickets that close every gap. If the call returns an error, correct it and call again. After it is accepted, stop.',
+                {
+                  requirements: z.array(
+                    z.object({
+                      requirementId: z.string(),
+                      status: z.enum(['met', 'partial', 'unmet']),
+                      evidence: z.string(),
+                    }),
+                  ),
+                  followUps: z.array(ticketSchema).default([]),
+                  summary: z.string(),
+                },
+                async (args) => reply(await deps.submit(args as AuditSubmission)),
+              ),
+            ];
   return {
     'symphony-factory': createSdkMcpServer({ name: 'symphony-factory', version: '0.1.0', tools }),
   };
@@ -236,6 +269,21 @@ export function validateVerdict(v: VerdictSubmission, criteriaCount: number): st
 
 export function verdictPasses(v: VerdictSubmission): boolean {
   return v.criteria.every((c) => c.met) && v.blockingIssues.length === 0;
+}
+
+/** Structural problems of a review; empty when the author could act on every finding. */
+export function validateReview(r: ReviewSubmission): string[] {
+  const errors: string[] = [];
+  if (r.summary.trim() === '') errors.push('the summary is empty');
+  for (const [i, f] of r.findings.entries()) {
+    if (f.title.trim() === '') errors.push(`finding ${i + 1} has no title`);
+    if (f.detail.trim() === '') errors.push(`finding ${i + 1} ("${f.title}") has no detail`);
+  }
+  return errors;
+}
+
+export function reviewPasses(r: ReviewSubmission): boolean {
+  return r.findings.every((f) => f.severity !== 'blocking');
 }
 
 /** Structural problems of an audit; empty when every requirement and every gap is accounted for. */

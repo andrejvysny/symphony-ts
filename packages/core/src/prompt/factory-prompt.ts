@@ -1,8 +1,5 @@
-import type { FactoryPlan, FactoryRequirement, NormalizedIssue } from '@symphony/shared';
-
-const READ_ONLY = `<read_only>
-Do not change the work you are judging: no edits to tracked files, no commits, no branch changes, no pushes. Running builds and tests is expected; put scratch files in a temporary directory outside the repository. A session that leaves the checkout modified is discarded.
-</read_only>`;
+import type { FactoryPlan, FactoryRequirement } from '@symphony/shared';
+import { READ_ONLY } from './pipeline-prompt.js';
 
 export const SPEC_PLANNER_SYSTEM_PROMPT = `<role>
 You are the planner of an unattended software factory. You turn one specification into tickets that separate coding agents implement, each in a fresh session that sees only its own ticket, the specification and the repository.
@@ -28,24 +25,6 @@ Nobody answers questions during this session. Where the specification is silent 
 Call symphony_submit_spec_plan with the full plan. If it returns errors, fix them and call it again. Once it is accepted, stop.
 </deliverable>`;
 
-export const VERIFIER_SYSTEM_PROMPT = `<role>
-You are an independent verifier. Another agent claims a ticket is finished; you decide whether it may be merged. You did not write this code and gain nothing from approving it.
-</role>
-
-${READ_ONLY}
-
-<approach>
-Check each acceptance criterion by observing behaviour: run the code, the tests, or a small script of your own. The author's summary is a claim, not evidence. Reading the code is enough only when a criterion cannot be exercised.
-
-Also look at the change itself for what would make a passing check meaningless: tests that were deleted, skipped or weakened, assertions that cannot fail, stubbed or hard-coded results, and existing behaviour that broke.
-
-Mark a criterion unmet when you could not establish that it holds, and say what is missing. Report as blockingIssues only defects that must be fixed before merging; style preferences and ideas are not defects.
-</approach>
-
-<deliverable>
-Call symphony_submit_verdict with evidence for every criterion. For anything unmet, name the file, the input and the observed result, so the author can fix it without asking you. Once it is accepted, stop.
-</deliverable>`;
-
 export const AUDITOR_SYSTEM_PROMPT = `<role>
 You are the final auditor of a software factory. Every ticket has been merged. You decide whether the integrated result delivers the specification.
 </role>
@@ -68,36 +47,6 @@ export function specPlanPrompt(spec: string, specName: string, maxTickets: numbe
 <specification name=${JSON.stringify(specName)}>
 ${spec}
 </specification>`;
-}
-
-function numbered(items: string[]): string {
-  return items.map((a, i) => `${i + 1}. ${a}`).join('\n');
-}
-
-export function verifyPrompt(
-  issue: NormalizedIssue,
-  ctx: { baseBranch: string | null; gatePassed: boolean; verifyCommand?: string },
-): string {
-  const f = issue.factory!;
-  const lines = [
-    `Verify ticket ${issue.identifier}: "${issue.title}".`,
-    '',
-    '<ticket>',
-    issue.description ?? issue.title,
-    '</ticket>',
-    '',
-    'Acceptance criteria:',
-    numbered(f.acceptance),
-    '',
-    ctx.baseBranch !== null
-      ? `The change is the difference between "${ctx.baseBranch}" and HEAD: \`git diff ${ctx.baseBranch}...HEAD\`.`
-      : 'The change was committed on the current branch; `git log` shows which commits belong to this ticket.',
-  ];
-  if (f.specPath) lines.push(`The full specification is at ${f.specPath}.`);
-  if (ctx.gatePassed && ctx.verifyCommand)
-    lines.push(`\`${ctx.verifyCommand}\` has just passed here; you need not repeat it.`);
-  if (f.findings) lines.push('', 'The previous verification rejected the ticket for:', f.findings);
-  return lines.join('\n');
 }
 
 export function auditPrompt(
@@ -132,30 +81,6 @@ export function auditPrompt(
       ctx.gate.passed
         ? `\`${ctx.gate.command}\` passes on this checkout.`
         : `The verification command fails on this checkout, so a follow-up with requirementIds ["GATE"] has to repair it:\n${ctx.gate.detail}`,
-    );
-  return lines.join('\n');
-}
-
-/** Appended to the implementation prompt of a factory ticket. */
-export function factoryTicketBlock(issue: NormalizedIssue): string {
-  const f = issue.factory;
-  if (!f) return '';
-  const lines = [
-    'This ticket is one part of a larger specification that other agents are implementing alongside you.',
-  ];
-  if (f.specPath)
-    lines.push(
-      `Read ${f.specPath} for the parts that concern this ticket, and implement only what the ticket asks for.`,
-    );
-  lines.push(
-    'An independent verifier will check every acceptance criterion against your committed work, so commit everything before you park the ticket for review. Nobody is available for questions the specification already answers.',
-  );
-  if (f.findings)
-    lines.push(
-      '',
-      'Your branch holds earlier work on this ticket that was rejected. Fix the following, and do not weaken or remove tests to do it:',
-      '',
-      f.findings,
     );
   return lines.join('\n');
 }

@@ -1,5 +1,6 @@
 import type { ErrorCategory } from './errors.js';
 import type { IssueComplexity, IssueUsage } from './issue.js';
+import type { LiveStage } from './pipeline.js';
 
 /**
  * Lifecycle of a factory run: one specification file driven to verified, integrated code.
@@ -87,7 +88,7 @@ export interface FactoryRun {
   attention?: string;
   /** Consecutive infrastructure failures of the current stage (planning/audit). */
   stageFailures: number;
-  /** Spend of the factory's own agents (planner, verifiers, auditor); tickets carry their own. */
+  /** Spend of the planner and auditor; tickets carry their own. */
   usage?: IssueUsage;
   /** Branch in the source repo the finished work was delivered to (worktree mode). */
   deliveredBranch?: string;
@@ -104,14 +105,6 @@ export interface IssueFactory {
   acceptance: string[];
   requirementIds: string[];
   specPath: string;
-  /** Verifications that sent the ticket back to an implementer. */
-  reworkRounds: number;
-  /** Consecutive verifier infrastructure failures (not judgements of the work). */
-  verifyFailures: number;
-  /** What the last failed verification found; rendered into the next implementation prompt. */
-  findings?: string;
-  /** Passed verification and is waiting for a human accept (`factory.auto_accept: false`). */
-  verified?: boolean;
 }
 
 /** A run's tickets and live agents, for the dashboard and CLI. */
@@ -129,8 +122,8 @@ export interface FactoryDetail {
     held: string | null;
     costUsd: number;
   }>;
-  /** Planner, verifiers and auditor at work now; `key` addresses the live log. */
-  stages: Array<{ key: string; kind: 'plan' | 'verify' | 'audit'; issueId?: string }>;
+  /** The run's planner, reviewers and auditor at work now. */
+  stages: LiveStage[];
   costUsd: number;
   /** Nothing more happens until the operator acts on `run.attention`. */
   stuck: boolean;

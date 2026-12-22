@@ -68,14 +68,9 @@ export function statusLines(d: FactoryDetail): string[] {
     lines.push(`  ${t.identifier} ${t.title}: ${at}${rework}`);
   }
   for (const s of d.stages) {
-    const ticket = d.tickets.find((t) => t.id === s.issueId);
-    lines.push(
-      s.kind === 'verify'
-        ? `  verifying ${ticket?.identifier ?? 'a ticket'}`
-        : s.kind === 'plan'
-          ? '  reading the specification'
-          : '  auditing the result against the specification',
-    );
+    if (s.step === 'planner') lines.push('  reading the specification');
+    else if (s.step === 'auditor') lines.push('  auditing the result against the specification');
+    else lines.push(`  ${s.step.replaceAll('_', ' ')} on ${s.identifier}`);
   }
   return lines;
 }

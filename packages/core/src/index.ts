@@ -15,6 +15,16 @@ export {
   type FactoryRun,
   type FactoryStatus,
 } from '@symphony/shared';
+export type {
+  IssuePipeline,
+  LiveStage,
+  PipelineAgentInfo,
+  PipelineMetrics,
+  PipelineOverview,
+  StageRecord,
+  StageStatus,
+} from '@symphony/shared';
+export type { PreviewResult } from './pipeline/previews.js';
 export type { FactoryAction, FactoryResult, StartFactoryInput } from './factory/controller.js';
 
 // config

@@ -5,7 +5,14 @@
  * host halves of the contract, and the API routes all import from here.
  */
 
-import type { AgentEffort, IssueComplexity, IssuePlan, PlanStatus } from '@symphony/shared';
+import type {
+  AgentEffort,
+  IssueComplexity,
+  IssuePipeline,
+  IssuePlan,
+  PlanStatus,
+  StageStatus,
+} from '@symphony/shared';
 import type { ProjectStatus } from '../host/project-runtime.js';
 
 // ---- board ----
@@ -38,6 +45,21 @@ export interface BoardIssueDTO {
   updatedAt: string | null;
   /** Plan-mode status for the card badge (planning / awaiting_input / ready / approved); null = no plan. */
   plan_status: PlanStatus | null;
+  /** Why the ticket waits for the operator (terminated, blocked, rejected too often); null if not. */
+  held: string | null;
+  /** Checks and reviews of the current attempt; null before an implementer was assigned. */
+  pipeline: BoardPipelineDTO | null;
+}
+
+/** A ticket's pipeline state without the reports, small enough for every card. */
+export interface BoardPipelineDTO {
+  round: number;
+  reworks: number;
+  /** Finished steps of the current round, oldest first. */
+  steps: Array<{ step: string; status: StageStatus }>;
+  passed: boolean;
+  merged: boolean;
+  released: boolean;
 }
 
 export interface BoardData {
@@ -102,6 +124,11 @@ export interface IssueDetailDTO {
   worktree_path: string | null;
   /** Plan-mode artifact (generated plan + Q&A + comments); null until a plan run starts. */
   plan: IssuePlan | null;
+  held: string | null;
+  /** Every check and review so far, with its report. */
+  pipeline: IssuePipeline | null;
+  /** Address of the application started from this ticket's work, while it runs. */
+  preview_url: string | null;
 }
 
 // ---- ticket writes ----

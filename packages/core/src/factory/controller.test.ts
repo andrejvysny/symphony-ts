@@ -1,165 +1,23 @@
-import type {
-  AgentEvent,
-  AuditSubmission,
-  CodingAgentBackend,
-  RunOptions,
-  RunResult,
-  VerdictSubmission,
-} from '@symphony/agent-backends';
-import type { FactoryPlan, FactoryRun, FactoryTicketPlan } from '@symphony/shared';
-import { MemoryTracker } from '@symphony/tracker';
 import { describe, expect, it } from 'vitest';
-import { Orchestrator } from '../orchestrator/orchestrator.js';
-import { FakeWorkspaceManager, testConfig } from '../test-support.js';
+import {
+  audit,
+  plan,
+  REVIEW,
+  setup,
+  ticket,
+  verdict,
+  type Script,
+} from '../pipeline/test-harness.js';
 
-const REVIEW = 'Human Review';
-
-const ticket = (key: string, over: Partial<FactoryTicketPlan> = {}): FactoryTicketPlan => ({
-  key,
-  title: `Build ${key}`,
-  description: `Make ${key}`,
-  acceptance: [`${key} works`],
-  requirementIds: ['R1'],
-  blockedBy: [],
-  complexity: 'standard',
-  ...over,
-});
-const plan = (tickets: FactoryTicketPlan[]): FactoryPlan => ({
-  summary: 'plan',
-  requirements: [{ id: 'R1', text: 'It works' }],
-  outOfScope: [],
-  assumptions: [],
-  tickets,
-});
-const verdict = (met: boolean, note = 'observed'): VerdictSubmission => ({
-  criteria: [{ criterion: 1, met, evidence: note }],
-  blockingIssues: [],
-  summary: met ? 'good' : 'bad',
-});
-const audit = (met: boolean, followUps: FactoryTicketPlan[] = []): AuditSubmission => ({
-  requirements: [{ requirementId: 'R1', status: met ? 'met' : 'unmet', evidence: 'ran it' }],
-  followUps,
-  summary: '',
-});
-
-type Failure = Partial<RunResult> & { status: 'error_execution' };
-interface Script {
-  plan?: FactoryPlan | Failure;
-  /** Verdict per ticket title and attempt; default: pass. */
-  verify?: (title: string, nth: number) => VerdictSubmission | Failure | 'silent';
-  audit?: (nth: number) => AuditSubmission | Failure;
-  /** Called while an implementer runs. Default: just parks the ticket for review. */
-  implement?: (opts: RunOptions) => Promise<void> | void;
-}
-
-function setup(script: Script, over: Record<string, unknown> = {}) {
-  const config = testConfig({
-    ...over,
-    agent: { max_turns: 1, ...((over['agent'] as object) ?? {}) },
-  });
-  const raw = config as unknown as { factory: Record<string, unknown> };
-  Object.assign(raw.factory, over['factory'] ?? {});
-  const tracker = new MemoryTracker({
-    activeStates: config.tracker.active_states,
-    terminalStates: config.tracker.terminal_states,
-  });
-  const wm = new FakeWorkspaceManager();
-  const calls: RunOptions[] = [];
-  const counts = new Map<string, number>();
-  let clock = Date.UTC(2030, 0, 1);
-
-  const backend: CodingAgentBackend = {
-    kind: 'claude-sdk',
-    async *run(opts): AsyncGenerator<AgentEvent, RunResult, void> {
-      calls.push(opts);
-      const at = new Date(clock).toISOString();
-      const ref = opts.issueRef!;
-      yield { type: 'session_started', sessionId: 's', at };
-      const nth = (counts.get(ref.id) ?? 0) + 1;
-      counts.set(ref.id, nth);
-      const tool = orchestrator.factory.stageToolForTest(ref.id);
-      let failure: Failure | undefined;
-      const submit = async (s: unknown): Promise<void> => {
-        if (s === 'silent') return;
-        if ((s as Failure).status === 'error_execution') {
-          failure = s as Failure;
-          return;
-        }
-        const r = await tool!.submit(s as never);
-        if (!r.ok) throw new Error(r.text);
-      };
-      if (tool?.stage === 'plan') await submit(script.plan ?? plan([ticket('a')]));
-      else if (tool?.stage === 'verify')
-        await submit(script.verify?.(ref.title, nth) ?? verdict(true));
-      else if (tool?.stage === 'audit') await submit(script.audit?.(nth) ?? audit(true));
-      else {
-        await script.implement?.(opts);
-        await tracker.updateIssueState(ref.id, REVIEW);
-      }
-      yield {
-        type: 'usage',
-        inputTokens: 10,
-        outputTokens: 5,
-        totalTokens: 15,
-        costUsd: 1,
-        absolute: true,
-        at,
-      };
-      const result: RunResult = {
-        status: 'success',
-        inputTokens: 10,
-        outputTokens: 5,
-        totalTokens: 15,
-        ...failure,
-      };
-      yield { type: 'result', result, at };
-      return result;
-    },
-  };
-  const make = () =>
-    new Orchestrator({ tracker, backend, workspaceManager: wm, config, now: () => clock });
-  let orchestrator = make();
-
-  /** Poll until `done`, advancing the injected clock so backoffs elapse. */
-  const drive = async (done: () => boolean | Promise<boolean>, max = 80): Promise<void> => {
-    for (let i = 0; i < max; i++) {
-      await orchestrator.runOnce();
-      await new Promise((r) => setTimeout(r, 2));
-      // The verification command is a real process, while the clock below is not: let it finish.
-      const patience = Date.now() + 10_000;
-      while (orchestrator.factory.stageCount() > 0 && Date.now() < patience)
-        await new Promise((r) => setTimeout(r, 2));
-      await orchestrator.settle();
-      if (await done()) return;
-      clock += 60_000;
-    }
-    throw new Error(`not reached; run: ${JSON.stringify(orchestrator.factory.list()[0])}`);
-  };
-  const start = async (autoApprove = true): Promise<string> => {
-    const r = await orchestrator.factory.start({ spec: '# Spec', specName: 's.md', autoApprove });
-    if (!r.ok) throw new Error(r.error);
-    return r.run.runId;
-  };
-  return {
-    tracker,
-    wm,
-    calls,
-    config,
-    drive,
-    start,
-    orch: () => orchestrator,
-    restart: () => (orchestrator = make()),
-    run: (): FactoryRun => orchestrator.factory.list()[0]!,
-    status: (s: FactoryRun['status']) => () => orchestrator.factory.list()[0]?.status === s,
-    byTitle: async (t: string) => (await tracker.fetchAllIssues()).find((i) => i.title === t)!,
-    advance: (ms: number) => (clock += ms),
-    now: () => clock,
-  };
+/** One reviewer is enough here; the pipeline has its own tests. */
+function factory(script: Script, over: Record<string, unknown> = {}) {
+  const pipeline = { agents: { reviewer: { enabled: false } }, ...(over['pipeline'] as object) };
+  return setup(script, { ...over, pipeline });
 }
 
 describe('FactoryController', () => {
   it('drives a spec through plan, implementation, verification, merge and audit', async () => {
-    const t = setup({ plan: plan([ticket('b', { blockedBy: ['a'] }), ticket('a')]) });
+    const t = factory({ plan: plan([ticket('b', { blockedBy: ['a'] }), ticket('a')]) });
     await t.start();
     await t.drive(t.status('completed'));
 
@@ -169,18 +27,19 @@ describe('FactoryController', () => {
     // The dependency held: b was implemented only after a had been merged.
     expect(t.wm.integrated.indexOf(a.id)).toBeLessThan(t.wm.integrated.indexOf(b.id));
     const order = t.calls.map((c) => c.issueRef!.id);
-    expect(order.indexOf(b.id)).toBeGreaterThan(order.indexOf(`factory:verify:${a.id}`));
+    expect(order.indexOf(b.id)).toBeGreaterThan(order.indexOf(`review:verifier:${a.id}`));
     expect(a.description).toContain('a works');
     expect(t.run().deliveredBranch).toMatch(/^symphony\/factory-/);
-    // planner + 2 verifiers + auditor; the tickets carry their own spend
-    expect(t.run().usage?.costUsd).toBe(4);
+    // planner + auditor; each ticket carries its implementer and verifier
+    expect(t.run().usage?.costUsd).toBe(2);
+    expect((await t.orch().factory.detail(t.run().runId))!.costUsd).toBe(6);
   });
 
   it('never lets a judge edit, and gives the planner a read-only session', async () => {
-    const t = setup({});
+    const t = factory({});
     await t.start();
     await t.drive(t.status('completed'));
-    const stages = t.calls.filter((c) => c.issueRef!.id.startsWith('factory:'));
+    const stages = t.calls.filter((c) => c.issueRef!.id.includes(':'));
     expect(stages.map((c) => c.permissionMode)).toEqual([
       'plan',
       'bypassPermissions',
@@ -191,7 +50,7 @@ describe('FactoryController', () => {
   });
 
   it('starts nothing before the operator approves the plan', async () => {
-    const t = setup({});
+    const t = factory({});
     const id = await t.start(false);
     await t.drive(t.status('awaiting_approval'));
     await t.orch().runOnce();
@@ -202,7 +61,7 @@ describe('FactoryController', () => {
   });
 
   it('sends rejected work back with the findings, then merges the fixed version', async () => {
-    const t = setup({ verify: (_t, nth) => verdict(nth > 1, 'crashes on empty input') });
+    const t = factory({ verify: (_t, nth) => verdict(nth > 1, 'crashes on empty input') });
     await t.start();
     await t.drive(t.status('completed'));
     const a = await t.byTitle('Build a');
@@ -214,12 +73,12 @@ describe('FactoryController', () => {
   });
 
   it('holds a ticket that keeps failing, blocks its dependents, and says so', async () => {
-    const t = setup(
+    const t = factory(
       {
         plan: plan([ticket('a'), ticket('b', { blockedBy: ['a'] })]),
         verify: () => verdict(false),
       },
-      { factory: { max_rework_rounds: 1 } },
+      { pipeline: { max_rework_rounds: 1 } },
     );
     await t.start();
     await t.drive(() => t.run().attention !== undefined);
@@ -239,10 +98,11 @@ describe('FactoryController', () => {
   });
 
   it('turns a merge conflict into rework instead of merging or stopping', async () => {
-    const t = setup({});
+    const t = factory({});
     await t.start();
     await t.drive(async () => (await t.tracker.fetchAllIssues()).length === 1);
     const a = await t.byTitle('Build a');
+    t.config.pipeline.agents['merge_conflict'] = { enabled: false };
     t.wm.baseConflicts.set(a.id, 'conflicts with "main" in x.ts');
     await t.drive(t.status('completed'));
     const prompts = t.calls.filter((c) => c.issueRef!.id === a.id).map((c) => c.prompt);
@@ -250,7 +110,10 @@ describe('FactoryController', () => {
   });
 
   it('merges nothing the verification command rejects, whatever the agents say', async () => {
-    const t = setup({}, { factory: { verify_command: 'echo boom; exit 3', max_rework_rounds: 0 } });
+    const t = factory(
+      {},
+      { pipeline: { check_command: 'echo boom; exit 3', max_rework_rounds: 0 } },
+    );
     t.wm.createForIssue = async (i) => {
       t.wm.created.push(i.id);
       return { path: '/tmp', branch: 'x', created: true };
@@ -258,23 +121,23 @@ describe('FactoryController', () => {
     await t.start();
     await t.drive(() => t.run().attention !== undefined);
     expect(t.wm.integrated).toEqual([]);
-    expect(t.calls.some((c) => c.issueRef!.id.startsWith('factory:verify'))).toBe(false);
-    expect((await t.byTitle('Build a')).factory?.findings).toContain('boom');
+    expect(t.calls.some((c) => c.issueRef!.id.startsWith('review:'))).toBe(false);
+    expect((await t.byTitle('Build a')).pipeline?.findings).toContain('boom');
   });
 
   it('repeats the gate, not the verdict, when the base moved during verification', async () => {
-    const t = setup({}, { factory: { verify_command: 'true' } });
+    const t = factory({}, { pipeline: { check_command: 'true' } });
     t.wm.createForIssue = async () => ({ path: '/tmp', branch: 'x', created: true });
     t.wm.createReview = async () => ({ path: '/tmp', branch: 'x', created: true });
     t.wm.behindBase = 1;
     await t.start();
     await t.drive(t.status('completed'));
     expect(t.wm.behindBase).toBe(0);
-    expect(t.calls.filter((c) => c.issueRef!.id.startsWith('factory:verify'))).toHaveLength(1);
+    expect(t.calls.filter((c) => c.issueRef!.id.startsWith('review:'))).toHaveLength(1);
   });
 
   it('closes gaps the audit finds with new tickets, a bounded number of times', async () => {
-    const t = setup(
+    const t = factory(
       { audit: (nth) => audit(false, [ticket(`gap${nth}`)]) },
       { factory: { max_audit_rounds: 1 } },
     );
@@ -294,7 +157,7 @@ describe('FactoryController', () => {
 
   it('waits for a usage limit to reset without counting a failure', async () => {
     let resets = 0;
-    const t = setup({
+    const t = factory({
       verify: (_t, nth) =>
         nth === 1
           ? { status: 'error_execution', error: 'limit', retryAt: (resets = t.now() + 3_600_000) }
@@ -305,24 +168,24 @@ describe('FactoryController', () => {
     const calls = t.calls.length;
     await t.orch().runOnce();
     expect(t.calls).toHaveLength(calls);
-    expect((await t.byTitle('Build a')).factory).toMatchObject({
-      verifyFailures: 0,
-      reworkRounds: 0,
+    expect((await t.byTitle('Build a')).pipeline).toMatchObject({
+      failures: 0,
+      reworks: 0,
     });
     await t.drive(t.status('completed'), 200);
     expect(t.now()).toBeGreaterThan(resets);
   });
 
   it('holds the ticket when the verifier itself keeps failing', async () => {
-    const t = setup({ verify: () => 'silent' });
+    const t = factory({ verify: () => 'silent' });
     await t.start();
     await t.drive(() => t.run().attention !== undefined);
-    expect(t.run().attention).toContain('verification could not run');
+    expect(t.run().attention).toContain('verifier could not run');
     expect(t.wm.integrated).toEqual([]);
   });
 
   it('discards the verdict of a verifier that changed the code', async () => {
-    const t = setup({
+    const t = factory({
       verify: (_t, nth) => {
         if (nth === 1) t.wm.tree = { head: 'h2', changes: '' };
         return verdict(true);
@@ -336,7 +199,7 @@ describe('FactoryController', () => {
 
   it('gives up planning after repeated failures and can be resumed', async () => {
     const script: Script = { plan: { status: 'error_execution', error: 'overloaded' } };
-    const t = setup(script);
+    const t = factory(script);
     const id = await t.start();
     await t.drive(t.status('failed'));
     expect(t.run().error).toContain('overloaded');
@@ -347,7 +210,7 @@ describe('FactoryController', () => {
   });
 
   it('continues from persisted state after a restart, without duplicating tickets', async () => {
-    const t = setup({ plan: plan([ticket('a'), ticket('b', { blockedBy: ['a'] })]) });
+    const t = factory({ plan: plan([ticket('a'), ticket('b', { blockedBy: ['a'] })]) });
     await t.start();
     await t.drive(async () => (await t.byTitle('Build a'))?.state === 'Done');
     // As if the process died between creating the tickets and recording it.
@@ -362,7 +225,7 @@ describe('FactoryController', () => {
   });
 
   it('pauses at the cost cap', async () => {
-    const t = setup({}, { factory: { max_total_cost_usd: 2 } });
+    const t = factory({}, { factory: { max_total_cost_usd: 2 } });
     await t.start();
     await t.drive(() => t.run().paused !== undefined);
     expect(t.run().paused!.reason).toContain('max_total_cost_usd');
@@ -372,7 +235,7 @@ describe('FactoryController', () => {
   });
 
   it('starts nothing while paused and discards open tickets when cancelled', async () => {
-    const t = setup({ plan: plan([ticket('a'), ticket('b', { blockedBy: ['a'] })]) });
+    const t = factory({ plan: plan([ticket('a'), ticket('b', { blockedBy: ['a'] })]) });
     const id = await t.start();
     await t.drive(async () => (await t.byTitle('Build a'))?.state === 'Done');
     await t.orch().factory.pause(id);
@@ -386,7 +249,7 @@ describe('FactoryController', () => {
   });
 
   it('leaves the accept to a human when auto_accept is off', async () => {
-    const t = setup({}, { factory: { auto_accept: false } });
+    const t = factory({}, { factory: { auto_accept: false } });
     await t.start();
     await t.drive(() => t.run().attention !== undefined);
     const a = await t.byTitle('Build a');
@@ -399,12 +262,12 @@ describe('FactoryController', () => {
   });
 
   it('in single_dir verifies each ticket before the next one touches the repo', async () => {
-    const t = setup(
+    const t = factory(
       {
         plan: plan([ticket('a'), ticket('b')]),
         verify: (title) => verdict(!title.endsWith('a')),
       },
-      { workspace: { mode: 'single_dir' }, factory: { max_rework_rounds: 0 } },
+      { workspace: { mode: 'single_dir' }, pipeline: { max_rework_rounds: 0 } },
     );
     await t.start();
     await t.drive(() => t.run().attention !== undefined);
@@ -414,7 +277,7 @@ describe('FactoryController', () => {
   });
 
   it('refuses a second run, an empty spec, and a stale base', async () => {
-    const t = setup({});
+    const t = factory({});
     const start = (spec: string) => t.orch().factory.start({ spec, specName: 's' });
     expect(await start(' ')).toMatchObject({ ok: false });
     t.wm.syncError = 'diverged';

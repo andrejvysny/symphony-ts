@@ -166,6 +166,7 @@ export class MemoryTracker
       else issue.resume = patch.resume;
     }
     if (patch.factory !== undefined) issue.factory = patch.factory;
+    if (patch.pipeline !== undefined) issue.pipeline = patch.pipeline;
     if (patch.rank !== undefined) {
       if (patch.rank === null) delete issue.rank;
       else issue.rank = patch.rank;
@@ -280,7 +281,7 @@ export class MemoryTracker
       state: input.stateName ?? input.stateId ?? 'Todo',
       branchName: null,
       url: null,
-      labels: [],
+      labels: input.labels?.map((l) => l.toLowerCase()) ?? [],
       blockedBy: [],
       createdAt: new Date(0).toISOString(),
       updatedAt: new Date(0).toISOString(),

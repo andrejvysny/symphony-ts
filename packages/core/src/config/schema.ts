@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isBuiltinAgent } from '../pipeline/agents.js';
 
 /**
  * Default workflow states for the Symphony custom flow (decision: custom states).
@@ -60,6 +61,94 @@ export const projectLimitsSchema = z
   })
   .strict();
 
+const effortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
+
+/** Settings of one pipeline agent. An id that is not built in defines a reviewer of your own. */
+export const pipelineAgentSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    /** Falls back to `pipeline.model`, then `agent.model`. */
+    model: z.string().min(1).optional(),
+    effort: effortSchema.optional(),
+    /** Added to the agent's prompt; required for a reviewer of your own. */
+    instructions: z.string().trim().min(1).optional(),
+    /** Display name of a reviewer of your own. */
+    name: z.string().trim().min(1).max(40).optional(),
+    /** A reviewer of your own needs to run things, instead of only reading. */
+    runs_code: z.boolean().optional(),
+  })
+  .strict();
+
+/**
+ * What happens to a ticket after its implementer is done: checks, independent reviewers, rework,
+ * merge, and what follows the merge. Every field is optional here because the same shape is used for
+ * per-project overrides, where a default would hide the global value; see {@link pipelineSchema}.
+ */
+export const pipelineOverridesSchema = z
+  .object({
+    /** Run it for ordinary board tickets too, not only for those of a factory run. */
+    board_tickets: z.boolean().optional(),
+    /** Merge a board ticket as soon as it passes; false waits for a human accept. */
+    auto_accept: z.boolean().optional(),
+    /**
+     * Shell command that must exit 0 before anything is merged, e.g. `pnpm build && pnpm test`. Run by
+     * Symphony itself (not by an agent) in the ticket's workspace.
+     */
+    check_command: z.string().trim().min(1).optional(),
+    check_timeout_ms: z.number().int().positive().optional(),
+    /** Rejections a ticket may be reworked for before it is held for the operator. */
+    max_rework_rounds: z.number().int().nonnegative().optional(),
+    /** Hold a ticket once its implementer and reviewers together have cost this much. */
+    max_ticket_cost_usd: z.number().positive().optional(),
+    effort: effortSchema.optional(),
+    /** Model for every pipeline agent without its own (falls back to `agent.model`). */
+    model: z.string().min(1).optional(),
+    agents: z.record(z.string().regex(/^[a-z][a-z0-9_]{0,31}$/), pipelineAgentSchema).optional(),
+    /**
+     * Start the application for QA and for the operator. `$PORT` is a free port, in both values and
+     * in the command's environment.
+     */
+    preview: z
+      .object({
+        start: z.string().trim().min(1),
+        url: z.string().trim().min(1).default('http://localhost:$PORT'),
+        ready_timeout_ms: z.number().int().positive().default(60_000),
+        /** An operator's preview stops by itself after this long. */
+        ttl_ms: z.number().int().positive().default(3_600_000),
+      })
+      .strict()
+      .optional(),
+    /** Run `check_command` once more on the merged result. */
+    post_merge_check: z.boolean().optional(),
+    /** Opt-in: run on the merged result once nothing after the merge objects. */
+    deploy_command: z.string().trim().min(1).optional(),
+    /** Run after a deploy; a failure triggers `rollback_command` and the incident agent. */
+    smoke_command: z.string().trim().min(1).optional(),
+    rollback_command: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+export const pipelineSchema = pipelineOverridesSchema.prefault({}).transform((p, ctx) => {
+  const agents = p.agents ?? {};
+  for (const [id, a] of Object.entries(agents))
+    if (!isBuiltinAgent(id) && a.instructions === undefined)
+      ctx.addIssue({
+        code: 'custom',
+        path: ['agents', id, 'instructions'],
+        message: `"${id}" is not a built-in agent, so it needs instructions`,
+      });
+  return {
+    ...p,
+    agents,
+    board_tickets: p.board_tickets ?? true,
+    auto_accept: p.auto_accept ?? false,
+    check_timeout_ms: p.check_timeout_ms ?? 1_200_000,
+    max_rework_rounds: p.max_rework_rounds ?? 3,
+    effort: p.effort ?? ('high' as const),
+    post_merge_check: p.post_merge_check ?? false,
+  };
+});
+
 /**
  * A registered project the dashboard can switch between. A project = a `project_id` (its dir key
  * under the file store's `data_root`) plus its own git repo folder. The *active* project is the one
@@ -101,6 +190,8 @@ export const projectEntrySchema = z
     workspace_mode: z.enum(workspaceModes).optional(),
     /** Per-project concurrency ceilings (clamped against the global caps). */
     limits: projectLimitsSchema.optional(),
+    /** This project's pipeline settings, merged over the global `pipeline` (set by the dashboard). */
+    pipeline: pipelineOverridesSchema.optional(),
   })
   .strict();
 
@@ -378,16 +469,8 @@ export const factorySchema = z
   .object({
     /** Start implementing as soon as the plan is valid, without the operator's approval. */
     auto_approve: z.boolean().default(false),
-    /** Move verified tickets to Done unattended; false parks them, verified, for a human accept. */
+    /** Move a run's tickets to Done once they pass the pipeline; false waits for a human accept. */
     auto_accept: z.boolean().default(true),
-    /**
-     * Shell command that must exit 0 before anything is merged, e.g. `pnpm build && pnpm test`. Run by
-     * Symphony itself (not by an agent) in the ticket's workspace and again on the integrated result.
-     */
-    verify_command: z.string().optional(),
-    verify_timeout_ms: z.number().int().positive().default(1_200_000),
-    /** Failed verifications a ticket may be reworked for before it is held for the operator. */
-    max_rework_rounds: z.number().int().nonnegative().default(3),
     /** Rounds of gap-closing tickets after a whole-spec audit before the operator is asked. */
     max_audit_rounds: z.number().int().nonnegative().default(2),
     max_tickets: z.number().int().positive().default(40),
@@ -395,9 +478,6 @@ export const factorySchema = z
     max_spec_chars: z.number().int().positive().default(400_000),
     /** Pause the run once its tickets and its own agents together have cost this much. */
     max_total_cost_usd: z.number().positive().optional(),
-    effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).default('high'),
-    /** Model for the planner, verifiers and auditor (falls back to `agent.model`). */
-    model: z.string().optional(),
   })
   .strict();
 
@@ -440,6 +520,7 @@ export const configSchema = z
     plan: planSchema.prefault({}),
     order: orderSchema.prefault({}),
     factory: factorySchema.prefault({}),
+    pipeline: pipelineSchema,
     server: serverSchema.optional(),
     worker: workerSchema.optional(),
     codex: codexSchema.optional(),
@@ -456,6 +537,8 @@ export type AgentConfig = z.infer<typeof agentSchema>;
 export type PlanConfig = z.infer<typeof planSchema>;
 export type OrderConfig = z.infer<typeof orderSchema>;
 export type FactoryConfig = z.infer<typeof factorySchema>;
+export type PipelineConfig = z.infer<typeof pipelineSchema>;
+export type PipelineOverrides = z.infer<typeof pipelineOverridesSchema>;
 export type WorkspaceConfig = z.infer<typeof workspaceSchema>;
 export type HooksConfig = z.infer<typeof hooksSchema>;
 export type ServerConfig = z.infer<typeof serverSchema>;

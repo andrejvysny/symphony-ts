@@ -21,6 +21,7 @@ import {
   listProjects as listProjectsOp,
   projectRow,
   removeProject as removeProjectOp,
+  updatePipeline as updatePipelineOp,
   updateProject as updateProjectOp,
   type ProjectOpsDeps,
 } from './host-projects.js';
@@ -52,6 +53,8 @@ export interface DashboardHost {
   listProjects(): Promise<ProjectsListDTO>;
   createProject(input: CreateProjectInput & { open?: boolean }): Promise<MultiProjectDTO>;
   updateProject(projectId: string, input: UpdateProjectInput): Promise<MultiProjectDTO>;
+  /** Change an open project's pipeline settings (JSON merge patch); it applies at once. */
+  updatePipeline(projectId: string, patch: Record<string, unknown>): Promise<void>;
   removeProject(projectId: string): Promise<{ removed: boolean }>;
   openProject(projectId: string): Promise<{ opened: boolean; code?: string; message?: string }>;
   closeProject(
@@ -273,6 +276,11 @@ export function buildDashboardHost(
       const row = await updateProjectOp(deps, projectId, input);
       emit({ type: 'project_updated', project_id: projectId });
       return row;
+    },
+
+    async updatePipeline(projectId: string, patch: Record<string, unknown>): Promise<void> {
+      await updatePipelineOp(deps, projectId, patch);
+      emit({ type: 'project_updated', project_id: projectId });
     },
 
     async removeProject(projectId: string): Promise<{ removed: boolean }> {

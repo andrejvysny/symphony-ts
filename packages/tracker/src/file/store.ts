@@ -124,10 +124,30 @@ const issueFactorySchema = z.object({
   acceptance: z.array(z.string()),
   requirementIds: z.array(z.string()),
   specPath: z.string(),
-  reworkRounds: z.number().int().nonnegative(),
-  verifyFailures: z.number().int().nonnegative(),
+});
+const pipelineSchema = z.object({
+  round: z.number().int().positive(),
+  reworks: z.number().int().nonnegative(),
+  records: z.array(
+    z.object({
+      step: z.string(),
+      round: z.number().int().positive(),
+      status: z.enum(['passed', 'failed', 'error', 'skipped']),
+      report: z.string(),
+      startedAt: z.string(),
+      endedAt: z.string(),
+      costUsd: z.number().optional(),
+    }),
+  ),
+  failures: z.number().int().nonnegative(),
   findings: z.string().optional(),
-  verified: z.boolean().optional(),
+  passed: z.boolean().optional(),
+  since: z.string().optional(),
+  base: z.string().nullable().optional(),
+  costUsd: z.number().nonnegative(),
+  mergedAt: z.string().optional(),
+  covers: z.array(z.string()).optional(),
+  releasedAt: z.string().optional(),
 });
 const factoryRunSchema = z.object({
   runId: z.string(),
@@ -226,6 +246,8 @@ const storedIssueSchema = z.object({
   resume: resumeSchema.optional(),
   /** Factory metadata; absent on tickets not created by a factory run. */
   factory: issueFactorySchema.optional(),
+  /** Checks and reviews (see @symphony/shared pipeline.ts); absent until the pipeline starts. */
+  pipeline: pipelineSchema.optional(),
 });
 export type StoredIssue = z.infer<typeof storedIssueSchema>;
 

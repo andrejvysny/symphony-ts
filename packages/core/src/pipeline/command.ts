@@ -1,6 +1,6 @@
 import { execa } from 'execa';
 
-export interface GateResult {
+export interface CommandResult {
   passed: boolean;
   /** Why it failed plus the tail of its output (where test runners put their summary). */
   detail: string;
@@ -10,13 +10,13 @@ export interface GateResult {
 const TAIL_CHARS = 8_000;
 
 /**
- * Run the operator's verification command. This is Symphony's own check: no agent can skip it,
- * misreport it, or talk its way past it.
+ * Run one of the operator's commands. This is Symphony's own check: no agent can skip it, misreport
+ * it, or talk its way past it.
  */
-export async function runGate(
+export async function runCommand(
   command: string,
   opts: { cwd: string; timeoutMs: number; signal: AbortSignal },
-): Promise<GateResult> {
+): Promise<CommandResult> {
   const r = await execa('bash', ['-lc', command], {
     cwd: opts.cwd,
     timeout: opts.timeoutMs,

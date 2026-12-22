@@ -14,6 +14,7 @@ import {
   OTHER_METHODS,
 } from './lib/validate.js';
 import { registerFactoryRoutes } from './routes/factory.js';
+import { registerPipelineRoutes } from './routes/pipeline.js';
 import { registerIssueRoutes } from './routes/issues.js';
 import { registerOrderRoutes } from './routes/orders.js';
 import { registerPlanRoutes } from './routes/plan.js';
@@ -54,6 +55,7 @@ export function createDashboardServer(host: DashboardHost): FastifyInstance {
   registerPlanRoutes(app, host);
   registerOrderRoutes(app, host);
   registerFactoryRoutes(app, host);
+  registerPipelineRoutes(app, host);
 
   app.setNotFoundHandler((_req, reply) => reply.code(404).send(errorBody('not_found')));
   return app;

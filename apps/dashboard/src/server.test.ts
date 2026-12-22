@@ -709,6 +709,43 @@ describe('scoped plan + sequence', () => {
   });
 });
 
+describe('pipeline', () => {
+  it('serves the overview and patches the settings of the addressed project', async () => {
+    const host = twoProjects();
+    const app = createDashboardServer(host);
+    const get = await app.inject({ method: 'GET', url: `${A}/pipeline` });
+    expect(get.statusCode).toBe(200);
+    expect(get.json()).toMatchObject({ unavailable: null, agents: [] });
+
+    const payload = { agents: { security: { enabled: true } } };
+    const patch = await app.inject({ method: 'PATCH', url: `${A}/pipeline`, payload });
+    expect(patch.statusCode).toBe(200);
+    expect(host.updatePipeline).toHaveBeenCalledWith('alpha', payload);
+
+    const list = await app.inject({ method: 'PATCH', url: `${A}/pipeline`, payload: [1] });
+    expect(list.statusCode).toBe(400);
+    vi.mocked(host.updatePipeline).mockRejectedValueOnce(new Error('bad effort'));
+    const bad = await app.inject({ method: 'PATCH', url: `${A}/pipeline`, payload });
+    expect(bad.statusCode).toBe(400);
+    expect(JSON.stringify(bad.json())).toContain('bad effort');
+    await app.close();
+  });
+
+  it('starts and stops a preview, reporting a failed start as 409', async () => {
+    const host = twoProjects();
+    const app = createDashboardServer(host);
+    const source = host.sources.get('alpha')!;
+    const url = `${A}/issues/i1/preview`;
+    const ok = await app.inject({ method: 'POST', url });
+    expect(ok.json()).toEqual({ ok: true, url: 'http://localhost:4100' });
+    vi.mocked(source.startPreview).mockResolvedValueOnce({ ok: false, error: 'exited (1)' });
+    expect((await app.inject({ method: 'POST', url })).statusCode).toBe(409);
+    expect((await app.inject({ method: 'DELETE', url })).statusCode).toBe(200);
+    expect(source.stopPreview).toHaveBeenCalledWith('i1');
+    await app.close();
+  });
+});
+
 describe('SSE', () => {
   /** `app.inject` cannot observe a hijacked reply — drive a real socket instead. */
   async function connect(

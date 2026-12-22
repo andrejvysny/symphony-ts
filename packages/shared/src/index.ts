@@ -31,3 +31,4 @@ export {
 export { COMPLEXITY_ORDER } from './issue.js';
 export { type ErrorCategory, BlockedError, WorkspaceSafetyError, ConfigError } from './errors.js';
 export * from './factory.js';
+export * from './pipeline.js';
