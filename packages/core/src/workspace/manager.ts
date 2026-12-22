@@ -4,6 +4,7 @@ import type { NormalizedIssue } from '@symphony/shared';
 import { ConfigError } from '@symphony/shared';
 import type { HooksConfig, WorkspaceConfig } from '../config/schema.js';
 import { isRemoteRepo } from '../config/resolve.js';
+import { noopLogger, type Logger } from '../observability/logger.js';
 import { runHook, type HookOutcome } from './hooks.js';
 import {
   addDetachedWorktree,
@@ -98,13 +99,20 @@ export class WorkspaceManager implements IWorkspaceManager {
   constructor(
     private readonly workspace: WorkspaceConfig & { root: string },
     private readonly hooks: HooksConfig,
+    private readonly logger: Logger = noopLogger,
   ) {}
 
   /** Clone the shared repo once. Must be called before createForIssue. */
   async init(): Promise<void> {
     if (!this.workspace.repo) throw new ConfigError('workspace.repo is required');
     await mkdir(this.workspace.root, { recursive: true });
-    this.shared = await ensureSharedClone(this.workspace.repo, this.workspace.root);
+    const { repo, root } = this.workspace;
+    this.shared = await ensureSharedClone(repo, root, (reason) =>
+      this.logger.warn(
+        { reason },
+        'cannot fetch the source repository; continuing with the existing clone, which may be stale',
+      ),
+    );
   }
 
   private hookEnv(issue: NormalizedIssue, wsPath: string, branch: string): Record<string, string> {

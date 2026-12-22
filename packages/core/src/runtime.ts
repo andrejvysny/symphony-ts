@@ -20,6 +20,7 @@ import {
 } from '@symphony/tracker';
 import { ConfigError } from '@symphony/shared';
 import type { SymphonyConfig } from './config/resolve.js';
+import type { Logger } from './observability/logger.js';
 import type { IWorkspaceManager } from './workspace/manager.js';
 import { WorkspaceManager } from './workspace/manager.js';
 import { SingleDirWorkspaceManager } from './workspace/single-dir-manager.js';
@@ -120,9 +121,9 @@ export function buildBackend(config: SymphonyConfig): CodingAgentBackend {
   );
 }
 
-export function buildWorkspaceManager(config: SymphonyConfig): IWorkspaceManager {
+export function buildWorkspaceManager(config: SymphonyConfig, logger?: Logger): IWorkspaceManager {
   if (config.workspace.mode === 'worktree') {
-    return new WorkspaceManager(config.workspace, config.hooks);
+    return new WorkspaceManager(config.workspace, config.hooks, logger);
   }
   return new SingleDirWorkspaceManager(config.workspace, config.hooks);
 }

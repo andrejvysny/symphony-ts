@@ -58,7 +58,8 @@ export function defaultProjectFactories(deps: DefaultFactoryDeps): ProjectFactor
   return {
     tracker: (scope) => buildTracker(scope.config),
     backend: (config) => buildBackend(config),
-    workspaceManager: (scope) => buildWorkspaceManager(scope.config),
+    workspaceManager: (scope) =>
+      buildWorkspaceManager(scope.config, deps.logger.child({ project_id: scope.projectId })),
     mcpConfig: (scope) =>
       buildMcpConfig(scope.config, { trackerSocketPath: projectSocketPath(scope) }),
     bridge: (scope) => startProjectBridge(scope, deps),
