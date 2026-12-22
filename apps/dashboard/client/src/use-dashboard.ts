@@ -19,6 +19,8 @@ import {
   type DashboardEvent,
   type HelloEvent,
   type HostCapabilities,
+  type PipelineOverview,
+  type PipelinePatch,
   type ProjectCapabilities,
   type ProjectDTO,
   type RuntimeInfo,
@@ -47,6 +49,8 @@ export interface ProjectView {
   sessions: SessionInfo[];
   meta: RuntimeInfo | null;
   caps: ProjectCapabilities | null;
+  /** Null while unknown; the board works without it. */
+  pipeline: PipelineOverview | null;
   status: ViewStatus;
   error: string | null;
   fetchedAt: number;
@@ -58,6 +62,7 @@ const EMPTY_VIEW: ProjectView = {
   sessions: [],
   meta: null,
   caps: null,
+  pipeline: null,
   status: 'loading',
   error: null,
   fetchedAt: 0,
@@ -216,12 +221,13 @@ export function useDashboard() {
   const revalidate = useCallback(async (projectId: string) => {
     const api = projectApi(projectId);
     try {
-      const [board, state, sessions, meta, caps] = await Promise.all([
+      const [board, state, sessions, meta, caps, pipeline] = await Promise.all([
         api.board(),
         api.state(),
         api.sessions(),
         api.meta(),
         api.capabilities(),
+        api.pipeline().catch(() => null),
       ]);
       setViews((v) =>
         putView(
@@ -233,6 +239,8 @@ export function useDashboard() {
             sessions: sessions.sessions,
             meta,
             caps,
+            // A server without the endpoint answers something else entirely.
+            pipeline: pipeline?.agents ? pipeline : null,
             status: 'ready',
             error: null,
             fetchedAt: Date.now(),
@@ -450,6 +458,17 @@ export function useDashboard() {
     [dropView, refreshActivity, refreshProjects, revalidate],
   );
 
+  /** Change the selected project's pipeline settings. Rejects, so a form can show the reason. */
+  const patchPipeline = useCallback(async (patch: PipelinePatch) => {
+    const id = selectedRef.current;
+    if (!id) return;
+    const pipeline = await projectApi(id).updatePipeline(patch);
+    setViews((v) => {
+      const cur = v.get(id);
+      return cur ? new Map(v).set(id, { ...cur, pipeline }) : v;
+    });
+  }, []);
+
   const view = selectedId ? (views.get(selectedId) ?? null) : null;
 
   return {
@@ -472,6 +491,7 @@ export function useDashboard() {
     refreshActivity,
     refreshSettings,
     revalidate,
+    patchPipeline,
     dropView,
   };
 }

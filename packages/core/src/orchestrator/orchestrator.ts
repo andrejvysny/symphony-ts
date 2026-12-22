@@ -40,6 +40,10 @@ import {
   uploadUrlToDiskPath,
 } from '@symphony/tracker';
 import type { SymphonyConfig } from '../config/resolve.js';
+import { FactoryController } from '../factory/controller.js';
+import { isCancelState } from '../factory/tickets.js';
+import { TicketPipeline } from '../pipeline/controller.js';
+import { StageRunner, type Stage, type StageHost } from '../pipeline/stages.js';
 import { dispatchPreflight } from '../config/validate.js';
 import {
   createSlotBudget,
@@ -111,10 +115,18 @@ export interface OrchestratorDeps {
   now?: () => number;
 }
 
+/** How long a run may continue once its ticket is parked for review. */
+const PARKED_GRACE_MS = 60_000;
+
 type StopIntent = 'terminal' | 'nonactive' | 'stall' | 'manual';
 
 /** Stall allowance multiplier for the pre-first-event setup phase (worktree clone / before_run). */
 const SETUP_STALL_MULTIPLIER = 3;
+
+/** Slack after a usage window's announced reset before dispatching again. */
+const USAGE_RESET_MARGIN_MS = 60_000;
+/** Sanity cap on a usage wait (weekly windows are the longest). */
+const MAX_USAGE_WAIT_MS = 8 * 24 * 3_600_000;
 
 export class Orchestrator {
   private readonly state: OrchestratorState = createState();
@@ -161,6 +173,15 @@ export class Orchestrator {
   private queue: Promise<unknown> = Promise.resolve();
   private running = false;
   private stopping = false;
+  /**
+   * Epoch ms until which the Claude usage window is exhausted (0 = open). While closed nothing new is
+   * dispatched: every start would be refused, and each refusal would otherwise cost a ticket a retry.
+   */
+  private usageLimitedUntil = 0;
+  /** Spec → verified code. Drives tickets through this orchestrator; see {@link FactoryController}. */
+  readonly factory: FactoryController;
+  readonly pipeline: TicketPipeline;
+  readonly stages: StageRunner;
   /** One-time agent-binary detection result (populated at start). */
   private detection: { found: boolean; binary: string } | undefined;
 
@@ -193,6 +214,40 @@ export class Orchestrator {
         { resolveAttachmentPath: this.resolveAttachmentPath },
       );
     this.mcpConfig = deps.mcpConfig;
+    const stageHost: StageHost = {
+      backend: this.backend,
+      logger: this.logger,
+      now: this.now,
+      config: () => this.config,
+      enqueue: (fn) => this.enqueue(fn),
+      wake: () => this.scheduleTick(0),
+      acquireSlot: () => this.tryAcquirePlanSlot(),
+      onAgentEvent: (entry, ev) => this.onAgentEvent(entry, ev),
+      waitForUsageReset: (at) => this.waitForUsageReset(at),
+    };
+    const ticketHost = {
+      ...stageHost,
+      tracker: this.tracker,
+      workspaceManager: this.workspaceManager,
+      isTracked: (id: string) =>
+        this.state.running.has(id) || this.state.claimed.has(id) || this.state.blocked.has(id),
+      finalize: (issue: NormalizedIssue, state: string) => this.finalizeTerminal(issue, state),
+    };
+    this.stages = new StageRunner(stageHost);
+    this.factory = new FactoryController(
+      { ...ticketHost, mergeFailure: (id) => this.mergeFailures.get(id)?.reason },
+      this.stages,
+    );
+    this.pipeline = new TicketPipeline(
+      {
+        ...ticketHost,
+        block: (issue, reason) => this.block(issue, reason),
+        suspended: (issue) => this.factory.suspends(issue),
+        autoAccept: (issue) =>
+          issue.factory ? this.config.factory.auto_accept : this.config.pipeline.auto_accept,
+      },
+      this.stages,
+    );
   }
 
   /** This project's tracker — the dashboard reads through this. */
@@ -224,7 +279,9 @@ export class Orchestrator {
   slotMember(): SlotMember {
     return {
       demand: (kind) =>
-        kind === 'impl' ? this.state.deferredImplDemand : this.state.pendingPlans.length,
+        kind === 'impl'
+          ? this.state.deferredImplDemand
+          : this.state.pendingPlans.length + (this.stages.wantsSlot() ? 1 : 0),
       onSlotFreed: () => this.scheduleTick(0),
     };
   }
@@ -479,6 +536,8 @@ export class Orchestrator {
     for (const entry of this.state.running.values()) entry.abort.abort();
     for (const entry of this.state.planRuns.values()) entry.run.abort.abort();
     for (const entry of this.state.orderRuns.values()) entry.run.abort.abort();
+    this.stages.stop();
+    await this.pipeline.previews.stopAll();
     this.rejectAllPendingAsks('orchestrator stopping');
     // Persist the final in-flight token usage before draining. The aborted workers' exit handlers are
     // enqueued asynchronously and typically land AFTER this drain (then the CLI calls process.exit),
@@ -516,7 +575,12 @@ export class Orchestrator {
 
   /** In-flight runs of every kind (implementation + read-only plan/order). 0 ⇒ safe to tear down. */
   busyCount(): number {
-    return this.state.running.size + this.state.planRuns.size + this.state.orderRuns.size;
+    return (
+      this.state.running.size +
+      this.state.planRuns.size +
+      this.state.orderRuns.size +
+      this.stages.count()
+    );
   }
 
   /** In-flight read-only PLAN runs (the dashboard's per-project activity row). */
@@ -550,6 +614,8 @@ export class Orchestrator {
 
   /** Stop a running session and hold the issue back from re-dispatch. */
   async terminate(issueId: string): Promise<{ terminated: boolean }> {
+    const stage = this.stages.get(issueId);
+    if (stage) return this.terminateStage(stage);
     return this.enqueue(async () => {
       this.paused.add(issueId);
       await this.markHeld(issueId, 'paused', 'operator terminated');
@@ -559,8 +625,10 @@ export class Orchestrator {
         this.state.retryAttempts.delete(issueId);
         this.state.claimed.delete(issueId);
       }
+      const judged = this.stages.live(new Set([issueId])).length > 0;
+      if (judged) await this.pipeline.drop(issueId);
       const entry = this.state.running.get(issueId);
-      if (!entry) return { terminated: false };
+      if (!entry) return { terminated: judged };
       this.stopIntents.set(issueId, 'manual');
       // Abort propagates to the backend, which owns tmux kill-session (agent-neutral).
       entry.abort.abort();
@@ -572,9 +640,18 @@ export class Orchestrator {
     });
   }
 
+  /** Stop one of the pipeline's agents, in a way that does not start it again on the next poll. */
+  private async terminateStage(stage: Stage): Promise<{ terminated: boolean }> {
+    if (this.pipeline.skip(stage.key)) return { terminated: true };
+    if (stage.issueId !== null) return this.terminate(stage.issueId);
+    await this.factory.pause(stage.subject);
+    stage.entry.abort.abort();
+    return { terminated: true };
+  }
+
   /** Terminate every running session. */
   async terminateAll(): Promise<{ terminated: number }> {
-    const ids = [...this.state.running.keys()];
+    const ids = [...this.state.running.keys(), ...this.stages.all().map((s) => s.key)];
     let n = 0;
     for (const id of ids) {
       const r = await this.terminate(id);
@@ -1821,7 +1898,8 @@ export class Orchestrator {
     const entry =
       this.state.running.get(issueId) ??
       this.state.planRuns.get(issueId)?.run ??
-      this.state.orderRuns.get(issueId)?.run;
+      this.state.orderRuns.get(issueId)?.run ??
+      this.stages.get(issueId)?.entry;
     if (entry) for (const ev of entry.eventBuffer) cb(ev);
     let set = this.logSubscribers.get(issueId);
     if (!set) {
@@ -1861,43 +1939,56 @@ export class Orchestrator {
     const entry =
       this.state.running.get(issueId) ??
       this.state.planRuns.get(issueId)?.run ??
-      this.state.orderRuns.get(issueId)?.run;
+      this.state.orderRuns.get(issueId)?.run ??
+      this.stages.get(issueId)?.entry;
     return entry?.eventBuffer.slice() ?? [];
   }
 
   /** List currently-running sessions for the dashboard. */
   listSessions(): SessionInfo[] {
-    return [...this.state.running.values()].map((e) => {
-      const todos = latestTodos(e.eventBuffer);
-      return {
-        issue_id: e.issue.id,
-        issue_identifier: e.identifier,
-        state: e.issue.state,
-        session_id: e.sessionId,
-        tmux_session: e.tmuxSession,
-        pid: e.pid,
-        backend: this.backend.kind,
-        started_at: new Date(e.startedAt).toISOString(),
-        last_event: e.lastEvent,
-        last_event_at: e.lastEventAt !== null ? new Date(e.lastEventAt).toISOString() : null,
-        last_action: lastActionLabel(e.eventBuffer),
-        turn_count: e.turnCount,
-        continuation_count: this.state.continuations.get(e.issue.id) ?? 0,
-        workspace_path: e.workspacePath,
-        tokens: {
-          input_tokens: e.tokens.inputTokens,
-          output_tokens: e.tokens.outputTokens,
-          total_tokens: e.tokens.totalTokens,
-          cache_read_tokens: e.tokens.cacheReadTokens,
-          cache_creation_tokens: e.tokens.cacheCreationTokens,
-          cost_usd: e.tokens.costUsd,
-        },
-        todos,
-        todo_progress: todos
-          ? { done: todos.filter((t) => t.status === 'completed').length, total: todos.length }
-          : null,
-      };
-    });
+    const stages = this.stages.all().map((s) => ({
+      ...this.sessionInfo(s.entry, s.step),
+      issue_id: s.key,
+      subject_issue_id: s.issueId,
+    }));
+    return [
+      ...[...this.state.running.values()].map((e) => this.sessionInfo(e, 'implementer')),
+      ...stages,
+    ];
+  }
+
+  private sessionInfo(e: RunningEntry, role: string): SessionInfo {
+    const todos = latestTodos(e.eventBuffer);
+    return {
+      issue_id: e.issue.id,
+      subject_issue_id: e.issue.id,
+      role,
+      issue_identifier: e.identifier,
+      state: e.issue.state,
+      session_id: e.sessionId,
+      tmux_session: e.tmuxSession,
+      pid: e.pid,
+      backend: this.backend.kind,
+      started_at: new Date(e.startedAt).toISOString(),
+      last_event: e.lastEvent,
+      last_event_at: e.lastEventAt !== null ? new Date(e.lastEventAt).toISOString() : null,
+      last_action: lastActionLabel(e.eventBuffer),
+      turn_count: e.turnCount,
+      continuation_count: this.state.continuations.get(e.issue.id) ?? 0,
+      workspace_path: e.workspacePath,
+      tokens: {
+        input_tokens: e.tokens.inputTokens,
+        output_tokens: e.tokens.outputTokens,
+        total_tokens: e.tokens.totalTokens,
+        cache_read_tokens: e.tokens.cacheReadTokens,
+        cache_creation_tokens: e.tokens.cacheCreationTokens,
+        cost_usd: e.tokens.costUsd,
+      },
+      todos,
+      todo_progress: todos
+        ? { done: todos.filter((t) => t.status === 'completed').length, total: todos.length }
+        : null,
+    };
   }
 
   /** Static run-wide constants the dashboard renders (capacity, caps, backend). */
@@ -1963,6 +2054,8 @@ export class Orchestrator {
         return;
       }
 
+      if (this.usageLimitedUntil > this.now()) return;
+
       let candidates: NormalizedIssue[];
       try {
         candidates = await this.tracker.fetchCandidateIssues();
@@ -1975,12 +2068,21 @@ export class Orchestrator {
       // before implementation so (in single_dir) queued plans run in the gap a finished impl leaves,
       // and the next impl waits until they finish (localImplCapacity is 0 while plans are queued/live).
       await this.drainPlanQueue();
+      this.stages.beginTick();
+      // The factory looks last: a ticket the pipeline just held may stop its whole run.
+      if (supportsBoard(this.tracker))
+        await this.pipeline.tick(await this.tracker.fetchAllIssues());
+      await this.factory.tick();
 
       // Gate order matters: reject the ticket on the per-state caps/holds FIRST, so a ticket that
       // isn't dispatchable here never consumes a slot another project could have used. Only then take
       // the slot — synchronously, before dispatch()'s first await, so the acquire is atomic.
       this.state.deferredImplDemand = 0;
-      for (const issue of sortForDispatch(candidates)) {
+      // Rework goes first: finishing beats starting, and in single_dir the next ticket would build on
+      // work that was rejected.
+      const reworked = (i: NormalizedIssue): number => (i.pipeline?.findings ? 0 : 1);
+      const queue = sortForDispatch(candidates).sort((a, b) => reworked(a) - reworked(b));
+      for (const issue of queue) {
         if (!this.shouldDispatch(issue)) continue;
         const lease = this.tryAcquireImplSlot();
         if (!lease) {
@@ -1993,6 +2095,12 @@ export class Orchestrator {
     } finally {
       this.state.pollCheckInProgress = false;
     }
+  }
+
+  /** Pick up a changed configuration now instead of at the next poll. */
+  async applyConfig(): Promise<void> {
+    await this.enqueue(async () => this.refreshConfig());
+    this.scheduleTick(0);
   }
 
   private refreshConfig(): void {
@@ -2085,7 +2193,8 @@ export class Orchestrator {
       const planBusy =
         this.state.planRuns.size > 0 ||
         this.state.orderRuns.size > 0 ||
-        this.state.pendingPlans.length > 0;
+        this.state.pendingPlans.length > 0 ||
+        this.stages.needsRepo();
       return this.state.running.size > 0 || planBusy ? 0 : 1;
     }
     const cap = Math.min(this.config.agent.max_concurrent_agents, this.slots.impl.capacity());
@@ -2113,7 +2222,7 @@ export class Orchestrator {
   private localPlanCapacity(): number {
     if (this.config.workspace.mode === 'single_dir' && this.state.running.size > 0) return 0;
     const cap = Math.min(this.config.agent.max_concurrent_plans, this.slots.plan.capacity());
-    const running = this.state.planRuns.size + this.state.orderRuns.size;
+    const running = this.state.planRuns.size + this.state.orderRuns.size + this.stages.count();
     return Math.max(cap - running, 0);
   }
 
@@ -2218,6 +2327,10 @@ export class Orchestrator {
     // ready tickets later in the sort still dispatch (the loop continues, not breaks). `blockedBy`
     // is `[]` for non-sequenced tickets, so this is inert until the Sequence feature populates it.
     if (blockedByNonTerminal(issue, terminal)) return false;
+    if (!this.factory.mayDispatch(issue)) return false;
+    // A blocker that is Done but whose merge conflicted is NOT in the base branch yet: its dependent
+    // would build on code that is missing the very thing it depends on.
+    if (issue.blockedBy.some((b) => this.mergeFailures.has(b.id))) return false;
     return true;
   }
 
@@ -2333,6 +2446,7 @@ export class Orchestrator {
     // From here on we await: a throw before the worker is launched would strand the running entry
     // (and with it the global slot), so unwind it explicitly and re-raise.
     try {
+      await this.pipeline.enroll(issue);
       if (attempt === 0) await this.markInProgressOnPickup(issue, entry);
       // Starting a run invalidates any prior persisted resume checkpoint; a later rememberResume
       // writes a fresh one if the task parks again with progress.
@@ -2545,6 +2659,18 @@ export class Orchestrator {
         const resumable = outcome.retryable !== false && this.sideEffectSeen(entry);
         if (resumable) await this.rememberResume(entry);
         else this.state.resumeSessions.delete(issueId);
+        if (outcome.retryAt !== undefined) {
+          this.waitForUsageReset(outcome.retryAt);
+          // Same attempt number: the ticket did nothing wrong.
+          this.scheduleRetry(
+            entry.issue,
+            Math.max(entry.retryAttempt, 1),
+            'failure',
+            outcome.error,
+            Math.max(this.usageLimitedUntil - this.now(), 0),
+          );
+          return;
+        }
         await this.failOrBlock(entry.issue, entry.retryAttempt + 1, {
           error: outcome.error,
           ...(outcome.category !== undefined ? { category: outcome.category } : {}),
@@ -2617,6 +2743,18 @@ export class Orchestrator {
     }
   }
 
+  /** Hold a ticket for the operator: in memory for the dashboard, on the ticket for restarts. */
+  private async block(issue: NormalizedIssue, reason: string): Promise<void> {
+    this.state.claimed.add(issue.id);
+    this.state.blocked.set(issue.id, {
+      issue,
+      identifier: issue.identifier,
+      reason,
+      blockedAt: this.now(),
+    });
+    await this.markHeld(issue.id, 'blocked', reason);
+  }
+
   private async failOrBlock(
     issue: NormalizedIssue,
     nextAttempt: number,
@@ -2672,15 +2810,27 @@ export class Orchestrator {
 
   // ---- retries ----
 
+  /** Close dispatch until the usage window resets (plus a minute, as the reset is not exact). */
+  private waitForUsageReset(retryAt: number): void {
+    const until = Math.min(retryAt + USAGE_RESET_MARGIN_MS, this.now() + MAX_USAGE_WAIT_MS);
+    if (until <= this.usageLimitedUntil) return;
+    this.usageLimitedUntil = until;
+    this.logger.warn(
+      { until: new Date(until).toISOString() },
+      'Claude usage limit reached; dispatch paused until it resets',
+    );
+  }
+
   private scheduleRetry(
     issue: NormalizedIssue,
     attempt: number,
     delayType: 'continuation' | 'failure',
     error?: string,
+    delayMs?: number,
   ): void {
     const existing = this.state.retryAttempts.get(issue.id);
     if (existing) clearTimeout(existing.timer);
-    const delay = retryDelay(attempt, delayType, this.config.agent.max_retry_backoff_ms);
+    const delay = delayMs ?? retryDelay(attempt, delayType, this.config.agent.max_retry_backoff_ms);
     const timer = setTimeout(() => {
       void this.enqueue(() => this.onRetryTimer(issue.id));
     }, delay);
@@ -2711,6 +2861,17 @@ export class Orchestrator {
 
     const fresh = candidates.find((c) => c.id === issueId);
     if (!fresh || !active.has(fresh.state)) {
+      this.state.claimed.delete(issueId);
+      this.state.continuations.delete(issueId);
+      return;
+    }
+    if (this.usageLimitedUntil > this.now()) {
+      const wait = this.usageLimitedUntil - this.now();
+      this.scheduleRetry(fresh, r.attempt, 'failure', 'waiting for the usage limit to reset', wait);
+      return;
+    }
+    if (!this.factory.mayDispatch(fresh)) {
+      // Paused or cancelled with its run: let go of it, so the poll picks it up once that changes.
       this.state.claimed.delete(issueId);
       this.state.continuations.delete(issueId);
       return;
@@ -2778,6 +2939,14 @@ export class Orchestrator {
         entry.abort.abort();
       } else if (active.has(ref.state)) {
         entry.issue.state = ref.state;
+        delete entry.parkedAt;
+      } else if (
+        ref.state === this.config.tracker.review_state &&
+        this.now() - (entry.parkedAt ??= this.now()) < PARKED_GRACE_MS
+      ) {
+        // The agent has just parked its own ticket and is saying goodbye. Killing it now would lose
+        // the run's cost, which Claude Code reports only at the very end.
+        continue;
       } else {
         this.stopIntents.set(id, 'nonactive');
         entry.abort.abort();
@@ -2812,11 +2981,6 @@ export class Orchestrator {
 
   // ---- terminal integration (merge-on-accept) ----
 
-  /** Cancel-type terminals (Cancelled/Canceled/Duplicate) are discarded, never merged. */
-  private isCancelState(name: string): boolean {
-    return /cancel|duplicate/i.test(name);
-  }
-
   /**
    * Integrate + clean up an issue that reached a terminal state. Completed-type terminals (Done/
    * Closed) merge the issue's work into the base branch first so the next worktree builds on top;
@@ -2831,12 +2995,13 @@ export class Orchestrator {
     // A terminal ticket is no longer a dispatch candidate — drop any stale hold / resume marker.
     if (issue.held !== undefined) await this.clearHeld(issue.id);
     if (issue.resume !== undefined) await this.persistResume(issue.id, null);
+    await this.pipeline.drop(issue.id);
     let stateName = terminalStateName;
     if (stateName === undefined) {
       const refs = await this.tracker.fetchIssueStatesByIds([issue.id]).catch(() => []);
       stateName = refs.find((r) => r.id === issue.id)?.state;
     }
-    if (stateName === undefined || !this.isCancelState(stateName)) {
+    if (stateName === undefined || !isCancelState(stateName)) {
       let res: { merged: boolean; conflict?: boolean; reason?: string };
       try {
         res = await this.workspaceManager.integrate(issue);
@@ -2867,6 +3032,10 @@ export class Orchestrator {
       if (res.merged) log.info({}, 'merged issue branch into base on accept');
     }
     await this.workspaceManager.cleanup(issue).catch(() => undefined);
+    const { mode, merge_on_accept } = this.config.workspace;
+    const integrated = mode === 'single_dir' || merge_on_accept;
+    if (integrated && stateName !== undefined && !isCancelState(stateName))
+      await this.pipeline.merged(issue.id);
   }
 
   /**
@@ -2954,6 +3123,8 @@ export class Orchestrator {
         seconds_running: this.state.totals.secondsRunning,
       },
       rate_limits: this.state.rateLimits,
+      usage_limited_until:
+        this.usageLimitedUntil > this.now() ? new Date(this.usageLimitedUntil).toISOString() : null,
     };
   }
 
@@ -2972,7 +3143,12 @@ export class Orchestrator {
 export type OrchestratorSnapshot = ReturnType<Orchestrator['snapshot']>;
 
 export interface SessionInfo {
+  /** Addresses the session (log, stop): the ticket's id, or the stage key of a pipeline agent. */
   issue_id: string;
+  /** The ticket it works on; null for a factory run's planner and auditor. */
+  subject_issue_id: string | null;
+  /** Which agent it is: `implementer`, a pipeline agent, or a step that runs a command. */
+  role: string;
   issue_identifier: string;
   state: string;
   session_id: string | null;

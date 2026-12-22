@@ -9,9 +9,12 @@ import {
   errorBody,
   LOOPBACK_HOSTS,
   MAX_FILE_BYTES,
+  MAX_JSON_BYTES,
   methodNotAllowed,
   OTHER_METHODS,
 } from './lib/validate.js';
+import { registerFactoryRoutes } from './routes/factory.js';
+import { registerPipelineRoutes } from './routes/pipeline.js';
 import { registerIssueRoutes } from './routes/issues.js';
 import { registerOrderRoutes } from './routes/orders.js';
 import { registerPlanRoutes } from './routes/plan.js';
@@ -29,7 +32,7 @@ const HAS_CLIENT = existsSync(`${CLIENT_DIR}/index.html`);
  * The multi-project dashboard API (v2). Routes are registered most-specific first.
  */
 export function createDashboardServer(host: DashboardHost): FastifyInstance {
-  const app = Fastify({ logger: false });
+  const app = Fastify({ logger: false, bodyLimit: MAX_JSON_BYTES });
   void app.register(multipart, { limits: { fileSize: MAX_FILE_BYTES, files: 10 } });
 
   // ---- UI ----
@@ -51,6 +54,8 @@ export function createDashboardServer(host: DashboardHost): FastifyInstance {
   registerIssueRoutes(app, host);
   registerPlanRoutes(app, host);
   registerOrderRoutes(app, host);
+  registerFactoryRoutes(app, host);
+  registerPipelineRoutes(app, host);
 
   app.setNotFoundHandler((_req, reply) => reply.code(404).send(errorBody('not_found')));
   return app;

@@ -11,6 +11,8 @@ export const OTHER_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'] as const;
 export const REFRESH_MIN_INTERVAL_MS = 500;
 export const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
 export const MAX_FILE_BYTES = 25 * 1024 * 1024;
+/** Large enough for a specification of `factory.max_spec_chars` in any script. */
+export const MAX_JSON_BYTES = 8 * 1024 * 1024;
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type Effort = (typeof EFFORTS)[number];

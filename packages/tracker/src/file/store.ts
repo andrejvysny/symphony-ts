@@ -117,6 +117,103 @@ const planSchema = z.object({
   updatedAt: z.string(),
 });
 
+// ---- factory (see @symphony/shared factory.ts) ----
+const issueFactorySchema = z.object({
+  runId: z.string(),
+  key: z.string(),
+  acceptance: z.array(z.string()),
+  requirementIds: z.array(z.string()),
+  specPath: z.string(),
+});
+const pipelineSchema = z.object({
+  round: z.number().int().positive(),
+  reworks: z.number().int().nonnegative(),
+  records: z.array(
+    z.object({
+      step: z.string(),
+      round: z.number().int().positive(),
+      status: z.enum(['passed', 'failed', 'error', 'skipped']),
+      report: z.string(),
+      startedAt: z.string(),
+      endedAt: z.string(),
+      costUsd: z.number().optional(),
+    }),
+  ),
+  failures: z.number().int().nonnegative(),
+  findings: z.string().optional(),
+  passed: z.boolean().optional(),
+  since: z.string().optional(),
+  base: z.string().nullable().optional(),
+  costUsd: z.number().nonnegative(),
+  mergedAt: z.string().optional(),
+  covers: z.array(z.string()).optional(),
+  releasedAt: z.string().optional(),
+});
+const factoryRunSchema = z.object({
+  runId: z.string(),
+  status: z.enum([
+    'planning',
+    'awaiting_approval',
+    'materializing',
+    'running',
+    'auditing',
+    'completed',
+    'needs_attention',
+    'failed',
+    'cancelled',
+  ]),
+  specName: z.string(),
+  specHash: z.string(),
+  specPath: z.string(),
+  autoApprove: z.boolean(),
+  plan: z
+    .object({
+      summary: z.string(),
+      requirements: z.array(z.object({ id: z.string(), text: z.string() })),
+      outOfScope: z.array(z.object({ requirementId: z.string(), reason: z.string() })),
+      assumptions: z.array(z.string()),
+      tickets: z.array(
+        z.object({
+          key: z.string(),
+          title: z.string(),
+          description: z.string(),
+          acceptance: z.array(z.string()),
+          requirementIds: z.array(z.string()),
+          blockedBy: z.array(z.string()),
+          complexity: z.enum(['simple', 'standard', 'complex']),
+        }),
+      ),
+    })
+    .optional(),
+  materialized: z.array(z.string()),
+  gapRounds: z.number().int().nonnegative(),
+  audits: z.array(
+    z.object({
+      round: z.number(),
+      at: z.string(),
+      gatePassed: z.boolean().nullable(),
+      requirements: z.array(
+        z.object({
+          requirementId: z.string(),
+          status: z.enum(['met', 'partial', 'unmet']),
+          evidence: z.string(),
+        }),
+      ),
+      summary: z.string(),
+    }),
+  ),
+  paused: z.object({ reason: z.string(), at: z.string() }).optional(),
+  attention: z.string().optional(),
+  stageFailures: z.number().int().nonnegative(),
+  usage: usageSchema.optional(),
+  deliveredBranch: z.string().optional(),
+  error: z.string().optional(),
+  errorCategory: z.string().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type StoredFactoryRun = z.infer<typeof factoryRunSchema>;
+
 const storedIssueSchema = z.object({
   id: z.string(),
   identifier: z.string(),
@@ -147,6 +244,10 @@ const storedIssueSchema = z.object({
   held: holdSchema.optional(),
   /** Warm-resume checkpoint for an interrupted mid-flight task; absent when none parked. */
   resume: resumeSchema.optional(),
+  /** Factory metadata; absent on tickets not created by a factory run. */
+  factory: issueFactorySchema.optional(),
+  /** Checks and reviews (see @symphony/shared pipeline.ts); absent until the pipeline starts. */
+  pipeline: pipelineSchema.optional(),
 });
 export type StoredIssue = z.infer<typeof storedIssueSchema>;
 
@@ -253,6 +354,7 @@ export class FileStore {
   private readonly issuesDir: string;
   private readonly uploadsDir: string;
   private readonly ordersDir: string;
+  private readonly factoryDir: string;
   private readonly metaFile: string;
   private readonly statesFile: string;
   private readonly labelsFile: string;
@@ -268,6 +370,7 @@ export class FileStore {
     this.issuesDir = path.join(this.projectDir, 'issues');
     this.uploadsDir = path.join(this.projectDir, 'uploads');
     this.ordersDir = path.join(this.projectDir, 'orders');
+    this.factoryDir = path.join(this.projectDir, 'factory');
     this.metaFile = path.join(this.projectDir, 'meta.json');
     this.statesFile = path.join(this.projectDir, 'states.json');
     this.labelsFile = path.join(this.projectDir, 'labels.json');
@@ -574,6 +677,65 @@ export class FileStore {
       if (run) out.push(run);
     }
     return out;
+  }
+
+  // ---- factory runs (factory/<runId>/{run.json,spec.md}) ----
+
+  private factoryFile(runId: string, name: 'run.json' | 'spec.md'): string {
+    if (!SAFE_KEY.test(runId) || runId.includes('..'))
+      throw new Error(`unsafe factory run id: ${runId}`);
+    return path.join(this.factoryDir, runId, name);
+  }
+
+  async readFactory(runId: string): Promise<StoredFactoryRun | null> {
+    await this.ensureProject();
+    return this.readJson(this.factoryFile(runId, 'run.json'), factoryRunSchema);
+  }
+
+  async writeFactory(
+    runId: string,
+    fn: (prev: StoredFactoryRun | undefined) => StoredFactoryRun,
+  ): Promise<StoredFactoryRun> {
+    await this.ensureProject();
+    const file = this.factoryFile(runId, 'run.json');
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    return withFileLock(file, async () => {
+      const next = fn((await this.readJson(file, factoryRunSchema)) ?? undefined);
+      await writeFileAtomic(file, JSON.stringify(next, null, 2));
+      return next;
+    });
+  }
+
+  async listFactories(): Promise<StoredFactoryRun[]> {
+    await this.ensureProject();
+    let names: string[];
+    try {
+      names = await fs.readdir(this.factoryDir);
+    } catch (e) {
+      if (isErrno(e, 'ENOENT')) return [];
+      throw e;
+    }
+    const runs = await Promise.all(
+      names.filter((n) => SAFE_KEY.test(n)).map((n) => this.readFactory(n)),
+    );
+    return runs.filter((r): r is StoredFactoryRun => r !== null);
+  }
+
+  async writeFactorySpec(runId: string, spec: string): Promise<string> {
+    await this.ensureProject();
+    const file = this.factoryFile(runId, 'spec.md');
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await writeFileAtomic(file, spec);
+    return file;
+  }
+
+  async readFactorySpec(runId: string): Promise<string | null> {
+    try {
+      return await fs.readFile(this.factoryFile(runId, 'spec.md'), 'utf8');
+    } catch (e) {
+      if (isErrno(e, 'ENOENT')) return null;
+      throw e;
+    }
   }
 
   // ---- states / labels ----

@@ -45,6 +45,9 @@ export function ActivityBadge(props: {
         <span class="ab-n" data-test="activity-running">
           ▶{running}
         </span>
+        {a && a.global.max_concurrent_agents > 0 && (
+          <span class="ab-cap">of {a.global.max_concurrent_agents}</span>
+        )}
         <span class={`ab-n${blocked > 0 ? ' warn' : ' dim'}`} data-test="activity-blocked">
           ▲{blocked}
         </span>

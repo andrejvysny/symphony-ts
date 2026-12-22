@@ -40,7 +40,7 @@ function emptyCaps(): AgentCapabilities {
 }
 
 /** Resolve a binary to an absolute path: a path with a separator is checked directly, else PATH-scanned. */
-async function resolveBinary(binary: string): Promise<string | null> {
+export async function resolveBinary(binary: string): Promise<string | null> {
   if (binary.includes('/') || binary.includes('\\')) {
     try {
       await access(binary, constants.X_OK);

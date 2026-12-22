@@ -5,7 +5,14 @@ import type { NormalizedIssue } from '@symphony/shared';
 import { ConfigError } from '@symphony/shared';
 import type { HooksConfig, WorkspaceConfig } from '../config/schema.js';
 import { runHook, type HookOutcome } from './hooks.js';
-import type { IntegrateResult, IWorkspaceManager, Workspace } from './manager.js';
+import { treeState } from './git-worktree.js';
+import type {
+  BaseUpdate,
+  IntegrateResult,
+  IWorkspaceManager,
+  TreeState,
+  Workspace,
+} from './manager.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -79,6 +86,10 @@ export class SingleDirWorkspaceManager implements IWorkspaceManager {
   }
 
   async createForIssue(_issue: NormalizedIssue): Promise<Workspace> {
+    return this.checkout();
+  }
+
+  private async checkout(): Promise<Workspace> {
     if (!this.repoDir) {
       throw new ConfigError('SingleDirWorkspaceManager.init() must run before createForIssue');
     }
@@ -107,6 +118,39 @@ export class SingleDirWorkspaceManager implements IWorkspaceManager {
   /** No-op: never delete the user's project directory. */
   async cleanup(_issue: NormalizedIssue): Promise<void> {
     /* intentionally empty */
+  }
+
+  // ---- factory: the repo itself is both workspace and integrated base ----
+  async syncBase(): Promise<string | null> {
+    return null;
+  }
+
+  async updateFromBase(_issue: NormalizedIssue): Promise<BaseUpdate> {
+    return { conflict: false, base: null };
+  }
+
+  async restore(_ws: Workspace, _head: string): Promise<void> {
+    /* intentionally empty: uncommitted changes here may be the user's */
+  }
+
+  async containsBase(_issue: NormalizedIssue): Promise<boolean> {
+    return true;
+  }
+
+  async treeState(wsPath: string): Promise<TreeState> {
+    return treeState(wsPath);
+  }
+
+  async createReview(_key: string): Promise<Workspace> {
+    return this.checkout();
+  }
+
+  async removeReview(_key: string): Promise<void> {
+    /* intentionally empty: it is the user's repo */
+  }
+
+  async deliver(_branch: string): Promise<string | null> {
+    return null;
   }
 
   private hookEnv(issue: NormalizedIssue, ws: Workspace): Record<string, string> {

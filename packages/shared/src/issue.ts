@@ -1,4 +1,6 @@
 import type { ErrorCategory } from './errors.js';
+import type { IssueFactory } from './factory.js';
+import type { IssuePipeline } from './pipeline.js';
 
 /** A blocker relation on an issue (from inverse `blocks` relations in the tracker). */
 export interface Blocker {
@@ -269,6 +271,10 @@ export interface NormalizedIssue {
   held?: Hold;
   /** Warm-resume checkpoint for an interrupted mid-flight task; omitted when none is parked. */
   resume?: ResumeCheckpoint;
+  /** Set on tickets created by a factory run (spec → verified code); omitted otherwise. */
+  factory?: IssueFactory;
+  /** Checks and reviews of the work so far; omitted until the pipeline takes the ticket on. */
+  pipeline?: IssuePipeline;
 }
 
 /** Minimal issue identity returned by state-refresh reads. */

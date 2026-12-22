@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useState } from 'preact/hooks';
 import { hostApi, type ActivityDTO, type ProjectDTO } from './api.js';
 import { sortProjects } from './project-panels.js';
 
@@ -19,8 +19,6 @@ export function ManageProjectsModal(props: {
   onOpen: (projectId: string) => void;
   onCloseProject: (projectId: string) => void;
   onAdd: () => void;
-  /** When set, open straight into this project's dev-server editor (from the header CTA). */
-  initialDevEditId?: string;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -37,21 +35,6 @@ export function ManageProjectsModal(props: {
     stop: string;
     url: string;
   } | null>(null);
-
-  // Header CTA path: open directly into the target project's dev-server editor (once, on mount).
-  useEffect(() => {
-    const id = props.initialDevEditId;
-    if (!id) return;
-    const p = props.projects.find((x) => x.project_id === id);
-    if (p)
-      setDevEdit({
-        id: p.project_id,
-        start: p.dev_server?.start ?? '',
-        stop: p.dev_server?.stop ?? '',
-        url: p.dev_server?.url ?? '',
-      });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   const run = async (id: string, fn: () => Promise<unknown>) => {
     setBusy(id);

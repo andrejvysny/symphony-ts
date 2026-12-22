@@ -711,6 +711,26 @@ describe('Orchestrator', () => {
     expect(wm.cleaned).toContain('4');
   });
 
+  it('lets an agent that parked its own ticket finish, but not forever', async () => {
+    const backend = new GatedBackend();
+    const { orchestrator, tracker } = setup({
+      issues: [makeIssue({ id: 'p', state: 'Todo' })],
+      backend,
+    });
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    tracker.setState('p', orchestrator.currentConfig().tracker.review_state);
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(backend.running).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(61_000);
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(backend.running).toBe(0);
+    expect(orchestrator.snapshot().counts.running).toBe(0);
+  });
+
   it('kills a stalled worker and schedules a retry', async () => {
     const backend = new GatedBackend();
     const { orchestrator } = setup({
@@ -1296,6 +1316,69 @@ describe('Orchestrator — hot reload rebuilds the MCP config', () => {
     // escalation floor now matches what the worker resolves from the live config.
     expect(factoryCalls).toEqual(['complex']);
 
+    await orchestrator.stop();
+  });
+});
+
+describe('usage limits', () => {
+  const RESET = 3_600_000;
+  const limited = {
+    status: 'error_execution',
+    error: "You've hit your limit",
+    category: 'rate_limited',
+    retryable: true,
+  } as const;
+
+  it('waits for the reset instead of spending retries or starting other tickets', async () => {
+    vi.setSystemTime(0);
+    const backend = new MockBackend([{ ...limited, retryAt: RESET }, { status: 'success' }]);
+    const { orchestrator } = setup({
+      issues: [makeIssue({ id: '1' }), makeIssue({ id: '2' })],
+      backend,
+      config: { agent: { max_failure_retries: 1, max_concurrent_agents: 1 } },
+    });
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(backend.calls).toHaveLength(1);
+    expect(orchestrator.snapshot().usage_limited_until).toBe(
+      new Date(RESET + 60_000).toISOString(),
+    );
+
+    await vi.advanceTimersByTimeAsync(RESET);
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(backend.calls).toHaveLength(1);
+    expect(orchestrator.snapshot().counts.blocked).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(61_000);
+    await flush(orchestrator);
+    expect(orchestrator.snapshot().usage_limited_until).toBeNull();
+    expect(backend.calls.length).toBeGreaterThan(1);
+    await orchestrator.stop();
+  });
+});
+
+describe('unmerged blockers', () => {
+  it('keeps a dependent waiting while its Done blocker is not merged', async () => {
+    const backend = new MockBackend();
+    const { orchestrator, wm } = setup({
+      issues: [
+        makeIssue({ id: '1', state: 'Done' }),
+        makeIssue({ id: '2', blockedBy: [{ id: '1', identifier: '1', state: 'Done' }] }),
+      ],
+      backend,
+    });
+    wm.integrateResult = { merged: false, conflict: true, reason: 'conflict' };
+    await orchestrator.onExternalMove('1');
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(backend.calls).toHaveLength(0);
+
+    wm.integrateResult = { merged: true };
+    await orchestrator.onExternalMove('1');
+    await orchestrator.runOnce();
+    await flush(orchestrator);
+    expect(backend.calls).toHaveLength(1);
     await orchestrator.stop();
   });
 });

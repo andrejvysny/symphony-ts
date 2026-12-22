@@ -3,6 +3,9 @@ import type {
   IssuePlan,
   IssueStateRef,
   NormalizedIssue,
+  FactoryRun,
+  IssueFactory,
+  IssuePipeline,
   OrderRun,
 } from '@symphony/shared';
 import { COMPLEXITY_ORDER } from '@symphony/shared';
@@ -19,6 +22,7 @@ import type {
   IssueRemover,
   IssueWriter,
   LabelInfo,
+  FactoryStore,
   OrderStore,
   PlanStore,
   Tracker,
@@ -99,6 +103,7 @@ export class FileTracker
     ActivityReader,
     PlanStore,
     OrderStore,
+    FactoryStore,
     ComplexityWriter
 {
   readonly kind = 'file';
@@ -178,6 +183,8 @@ export class FileTracker
       ...(s.plan !== undefined ? { plan: s.plan as IssuePlan } : {}),
       ...(s.held !== undefined ? { held: s.held } : {}),
       ...(s.resume !== undefined ? { resume: s.resume } : {}),
+      ...(s.factory !== undefined ? { factory: s.factory as IssueFactory } : {}),
+      ...(s.pipeline !== undefined ? { pipeline: s.pipeline as IssuePipeline } : {}),
     };
   }
 
@@ -310,6 +317,9 @@ export class FileTracker
         if (patch.resume === null) delete next.resume;
         else next.resume = patch.resume;
       }
+      // Factory metadata is controller-written — persist silently.
+      if (patch.factory !== undefined) next.factory = patch.factory;
+      if (patch.pipeline !== undefined) next.pipeline = patch.pipeline;
       // rank/blockedBy are Sequence-written dispatch metadata — persist silently (no activity spam
       // across a sequenced batch). null rank clears back to unranked.
       if (patch.rank !== undefined) {
@@ -397,13 +407,14 @@ export class FileTracker
       state: input.stateName ?? input.stateId ?? 'Todo',
       branchName: null,
       url: null,
-      labels: [],
+      labels: input.labels?.map((l) => l.toLowerCase()) ?? [],
       blockedBy: [],
       createdAt: ts,
       updatedAt: ts,
       ...(input.model !== undefined ? { model: input.model } : {}),
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
       ...(input.complexity !== undefined ? { complexity: input.complexity } : {}),
+      ...(input.factory !== undefined ? { factory: input.factory } : {}),
     };
     await this.store.putNewIssue(issue);
     await this.store.appendActivity(id, {
@@ -476,6 +487,33 @@ export class FileTracker
   async getPlan(issueId: string): Promise<IssuePlan | null> {
     const s = await this.store.readIssue(issueId);
     return s?.plan !== undefined ? (s.plan as IssuePlan) : null;
+  }
+
+  // ---- FactoryStore ---- (zod-validated against FactoryRun's shape; cast as with the order store)
+  async updateFactory(
+    runId: string,
+    fn: (prev: FactoryRun | undefined) => FactoryRun,
+  ): Promise<FactoryRun> {
+    return (await this.store.writeFactory(runId, (prev) =>
+      fn(prev as FactoryRun | undefined),
+    )) as FactoryRun;
+  }
+
+  async getFactory(runId: string): Promise<FactoryRun | null> {
+    return (await this.store.readFactory(runId)) as FactoryRun | null;
+  }
+
+  async listFactories(): Promise<FactoryRun[]> {
+    const runs = (await this.store.listFactories()) as FactoryRun[];
+    return runs.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  }
+
+  async writeFactorySpec(runId: string, spec: string): Promise<string> {
+    return this.store.writeFactorySpec(runId, spec);
+  }
+
+  async readFactorySpec(runId: string): Promise<string | null> {
+    return this.store.readFactorySpec(runId);
   }
 
   // ---- OrderStore ----

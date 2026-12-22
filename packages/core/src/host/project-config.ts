@@ -133,6 +133,7 @@ function entryLayer(entry: ProjectEntry): RawFrontMatter {
     workspace,
     agent,
     ...(entry.logs_root !== undefined ? { logs_root: entry.logs_root } : {}),
+    ...(entry.pipeline !== undefined ? { pipeline: entry.pipeline } : {}),
   };
 }
 

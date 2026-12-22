@@ -18,8 +18,8 @@
   --fg-1: #e4e4e7;
   --fg-2: #d4d4d8;
   --muted: #a1a1aa;
-  --muted-2: #71717a;
-  --faint: #52525b;
+  --muted-2: #93939e;
+  --faint: #82828d;
   --faint-2: #3f3f46;
 
   --green: #34d399;
@@ -77,8 +77,8 @@
   --fg-1: #27272a;
   --fg-2: #3f3f46;
   --muted: #52525b;
-  --muted-2: #71717a;
-  --faint: #a1a1aa;
+  --muted-2: #62626b;
+  --faint: #6b6b74;
   --faint-2: #d4d4d8;
 
   --green: #059669;
@@ -125,7 +125,7 @@ body {
   color: var(--muted-2);
 }
 .empty {
-  color: var(--faint-2);
+  color: var(--faint);
   font-size: 11px;
   font-style: italic;
 }
@@ -216,10 +216,15 @@ body {
   height: 18px;
   background: var(--hairline);
 }
-.topmeta {
-  font-family: var(--mono);
-  font-size: 11.5px;
-  color: var(--faint);
+@media (max-width: 1360px) {
+  .topbar .topmeta,
+  .topbar .sep:has(+ .topmeta),
+  .topbar .gauge .cap {
+    display: none;
+  }
+  .topbar .btn {
+    white-space: nowrap;
+  }
 }
 
 /* capacity gauge */
@@ -308,14 +313,14 @@ body {
 }
 
 /* live dot (ping + core) */
-.live {
+.live-dot {
   position: relative;
   display: inline-flex;
   width: 7px;
   height: 7px;
   flex: none;
 }
-.live::before {
+.live-dot::before {
   content: '';
   position: absolute;
   inset: 0;
@@ -323,7 +328,7 @@ body {
   background: var(--green-deep);
   animation: sym-ping 1.8s ease-out infinite;
 }
-.live::after {
+.live-dot::after {
   content: '';
   position: relative;
   width: 7px;
@@ -455,9 +460,6 @@ body {
   flex-direction: column;
   min-height: 0;
 }
-.lane.wide {
-  flex-grow: 1.5;
-}
 .lane-head {
   display: flex;
   align-items: center;
@@ -495,19 +497,6 @@ body {
 .lane-count.hot {
   color: var(--muted);
 }
-.lane-collapse {
-  background: var(--surface);
-  border: 1px solid var(--hairline);
-  border-radius: 5px;
-  color: var(--muted-2);
-  font-size: 11px;
-  line-height: 1;
-  padding: 2px 6px;
-  cursor: pointer;
-}
-.lane-collapse:hover {
-  color: var(--fg-1);
-}
 .lane-body {
   flex: 1;
   display: flex;
@@ -532,42 +521,8 @@ body {
   border-color: var(--blue);
   background: var(--blue-wash);
 }
-.lane-body.empty-pad {
-  align-items: center;
-  justify-content: center;
-  border-style: dashed;
-}
 
 /* ghost "add new" card — per-lane affordance to create a ticket directly into a column */
-.ghost-card {
-  appearance: none;
-  width: 100%;
-  background: transparent;
-  border: 1.5px dashed var(--hairline);
-  border-radius: 8px;
-  padding: 10px 12px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  font: inherit;
-  font-size: 12px;
-  color: var(--muted-2);
-  cursor: pointer;
-  transition:
-    border-color 0.15s,
-    color 0.15s,
-    background 0.15s;
-}
-.ghost-card:hover {
-  border-color: var(--blue);
-  color: var(--blue);
-  background: var(--blue-wash);
-}
-.ghost-card .ghost-plus {
-  font-size: 14px;
-  line-height: 1;
-}
 
 /* collapsed terminal rails */
 .rails {
@@ -595,9 +550,6 @@ body {
   font-family: var(--mono);
   font-size: 16px;
   color: var(--fg);
-}
-.rail .n.zero {
-  color: var(--faint);
 }
 .rail .lbl {
   writing-mode: vertical-rl;
@@ -672,10 +624,6 @@ body {
   color: var(--muted);
   line-height: 1.45;
 }
-.card-ts {
-  font-size: 10px;
-  color: var(--muted-2);
-}
 
 /* status pill */
 .pill {
@@ -713,11 +661,6 @@ body {
   background: rgba(251, 146, 60, 0.14);
   text-transform: uppercase;
   letter-spacing: 0.03em;
-}
-.card-top-right {
-  display: flex;
-  align-items: center;
-  gap: 6px;
 }
 
 /* action line (terminal echo) */
@@ -771,11 +714,6 @@ body {
   background: transparent;
   color: var(--muted-2);
   padding: 2px 0;
-}
-.diff-add {
-  font-family: var(--mono);
-  font-size: 10.5px;
-  color: var(--green);
 }
 
 /* ---- overlay / modals ---- */
@@ -1259,12 +1197,6 @@ textarea {
   font-size: 11px;
   color: var(--muted);
 }
-.cmt .avatar.ai {
-  border-color: var(--green-border);
-  font-family: var(--mono);
-  font-size: 9px;
-  color: var(--green);
-}
 .cmt .body {
   flex: 1;
   display: flex;
@@ -1466,11 +1398,6 @@ body.resizing-x {
   line-height: 1.3;
   letter-spacing: -0.01em;
 }
-.tagrow {
-  display: flex;
-  gap: 7px;
-  flex-wrap: wrap;
-}
 .tag {
   font-family: var(--mono);
   font-size: 10.5px;
@@ -1479,37 +1406,6 @@ body.resizing-x {
   border: 1px solid var(--hairline);
   border-radius: 5px;
   padding: 3px 8px;
-}
-.stats {
-  flex: none;
-  display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
-  border-bottom: 1px solid var(--hairline-2);
-}
-.stat {
-  padding: 14px 16px;
-  border-right: 1px solid var(--hairline-2);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.stat:last-child {
-  border-right: none;
-}
-.stat .n {
-  font-family: var(--mono);
-  font-size: 17px;
-  color: var(--fg);
-}
-.stat .n small {
-  color: var(--faint);
-  font-size: 13px;
-}
-.stat .k {
-  font-size: 10px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--muted-2);
 }
 .stall {
   flex: none;
@@ -1533,26 +1429,6 @@ body.resizing-x {
   text-transform: none;
   letter-spacing: 0;
   color: var(--muted);
-}
-.meter {
-  height: 5px;
-  border-radius: 9999px;
-  background: var(--surface);
-  overflow: hidden;
-}
-.meter > i {
-  display: block;
-  height: 100%;
-  background: var(--green);
-  border-radius: 9999px;
-}
-.meter.warn > i {
-  background: var(--amber);
-}
-.stall .foot {
-  font-family: var(--mono);
-  font-size: 10px;
-  color: var(--faint);
 }
 .plan {
   flex: none;
@@ -1690,32 +1566,6 @@ body.resizing-x {
   grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
   gap: 12px;
   align-content: start;
-}
-.agent-card {
-  background: var(--surface);
-  border: 1px solid var(--green-border);
-  border-radius: 10px;
-  padding: 13px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  cursor: pointer;
-}
-.agent-card.idle {
-  border-color: var(--hairline);
-}
-.agent-card .log {
-  font-family: var(--mono);
-  font-size: 10.5px;
-  color: var(--muted);
-  background: var(--board);
-  border: 1px solid var(--hairline-2);
-  border-radius: 7px;
-  padding: 9px;
-  line-height: 1.6;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .fill {
   flex: 1;
@@ -1891,7 +1741,7 @@ body.resizing-x {
 
 /* ---- settings modal ---- */
 .modal.settings {
-  width: 560px;
+  width: 600px;
 }
 .settings-body {
   max-height: 64vh;
@@ -2028,40 +1878,6 @@ body.resizing-x {
 }
 
 /* ---- ticket sidebar: dispatch button + assignee ---- */
-.dispatch-btn {
-  height: 38px;
-  font-size: 13px;
-}
-.assignee {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 34px;
-  padding: 0 11px;
-  background: var(--surface);
-  border: 1px solid var(--hairline);
-  border-radius: 7px;
-}
-.assignee .ai-badge,
-.cmt .avatar.ai-inline {
-  width: 20px;
-  height: 20px;
-  flex: none;
-  border-radius: 5px;
-  background: var(--board);
-  border: 1px solid var(--green-border);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-family: var(--mono);
-  font-size: 8px;
-  color: var(--green);
-}
-.assignee .an {
-  font-size: 12.5px;
-  color: var(--fg-1);
-  font-family: var(--mono);
-}
 
 /* ---- ticket footer: delete + confirm ---- */
 .ticket-foot .foot-left {
@@ -2235,41 +2051,9 @@ body.resizing-x {
   font-size: 11px;
   border-radius: 6px;
 }
-.card-plan {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 6px;
-}
 /* the in-ticket Plan call-to-action button — paired (above) with the solid Dispatch button:
    a tinted outline CTA, centered when fresh, structured (label left / status badge right) once a
    plan exists. Matches the Dispatch button's 38px height so the two read as one stack. */
-.plan-cta {
-  height: 38px;
-  margin-bottom: 10px;
-  gap: 9px;
-  font-size: 13px;
-  border: 1px solid var(--blue-lane);
-  background: transparent;
-  color: var(--fg);
-}
-.plan-cta:hover {
-  background: var(--blue-wash);
-  border-color: var(--blue);
-  filter: none;
-}
-.plan-cta-ic {
-  font-size: 14px;
-  line-height: 1;
-}
-.plan-cta-text {
-  font-weight: 600;
-}
-.plan-cta .plan-badge {
-  margin-left: auto;
-  padding: 2px 8px;
-  font-size: 10px;
-}
 .modal-foot {
   flex: none;
   display: flex;
@@ -3544,17 +3328,6 @@ body.resizing-x {
   font-family: var(--mono, ui-monospace, monospace);
   letter-spacing: 0;
 }
-.card-deps {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin-top: 5px;
-  font-size: 11px;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .dep-icon {
   color: var(--amber);
   flex: none;
@@ -3768,4 +3541,44 @@ body.resizing-x {
 .picker-foot {
   display: flex;
   justify-content: flex-start;
+}
+
+/* ---- Factory tab (builds on the Sequence tab's layout) ---- */
+.fac-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.fac-gap {
+  flex: 1;
+}
+.fac-note {
+  margin: 0;
+  white-space: pre-line;
+}
+.fac-file,
+.fac-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--fg-2);
+}
+.fac-spec {
+  min-height: 260px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+.fac-ticket {
+  width: 100%;
+  font: inherit;
+  text-align: left;
+}
+.fac-list {
+  margin: 0 0 14px;
+  padding-left: 20px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--fg-1);
 }

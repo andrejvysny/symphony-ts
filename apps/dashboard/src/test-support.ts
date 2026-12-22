@@ -69,6 +69,7 @@ export function seededSnapshot(identifier = 'MT-1'): OrchestratorSnapshot {
       seconds_running: 12,
     },
     rate_limits: null,
+    usage_limited_until: null,
   };
 }
 
@@ -85,6 +86,7 @@ function activityFor(projectId: string): ProjectActivity {
     merge_failures: 0,
     plan_running: 0,
     order_running: 0,
+    factory_running: 0,
     dev_server_running: false,
     running_issues: [{ issue_id: 'r1', identifier: 'MT-1', started_at: new Date(0).toISOString() }],
   };
@@ -122,6 +124,7 @@ export function fakeProjectSource(projectId: string, identifier = 'MT-1'): Proje
       board: true,
       write: true,
       order: true,
+      factory: true,
       dev_server: false,
       plan: true,
     }),
@@ -148,6 +151,8 @@ export function fakeProjectSource(projectId: string, identifier = 'MT-1'): Proje
             createdAt: null,
             updatedAt: null,
             plan_status: null,
+            held: null,
+            pipeline: null,
           },
         ],
         Done: [],
@@ -170,6 +175,8 @@ export function fakeProjectSource(projectId: string, identifier = 'MT-1'): Proje
     listSessions: () => [
       {
         issue_id: 'r1',
+        subject_issue_id: 'r1',
+        role: 'implementer',
         issue_identifier: identifier,
         state: 'In Progress',
         session_id: 's1',
@@ -208,6 +215,13 @@ export function fakeProjectSource(projectId: string, identifier = 'MT-1'): Proje
     resolvePlanComment: vi.fn().mockResolvedValue({ ok: true }),
     approvePlan: vi.fn().mockResolvedValue({ approved: true }),
     cancelPlan: vi.fn().mockResolvedValue({ cancelled: true }),
+    listFactories: vi.fn().mockResolvedValue([]),
+    getFactory: vi.fn().mockResolvedValue(null),
+    startFactory: vi.fn().mockResolvedValue({ ok: true, run: { runId: 'f1' } }),
+    factoryAction: vi.fn().mockResolvedValue({ ok: false, error: 'not now' }),
+    pipeline: vi.fn().mockResolvedValue({ unavailable: null, agents: [], live: [] }),
+    startPreview: vi.fn().mockResolvedValue({ ok: true, url: 'http://localhost:4100' }),
+    stopPreview: vi.fn().mockResolvedValue({ stopped: true }),
     startOrder: vi.fn().mockResolvedValue({ started: true, runId: 'run-1' }),
     getOrder: vi.fn().mockResolvedValue(null),
     listOrders: vi.fn().mockResolvedValue([]),
@@ -326,6 +340,7 @@ export function fakeHost(opts: FakeHostOptions = {}): FakeHost {
       workspace: { branch_prefix: 'symphony/', mode: 'single_dir', merge_on_accept: true },
       plan: { qa_mode: 'live' },
     }),
+    updatePipeline: vi.fn().mockResolvedValue(undefined),
     updateSettings: vi.fn().mockResolvedValue(undefined),
     getUsageLimits: vi.fn().mockResolvedValue({
       available: true,

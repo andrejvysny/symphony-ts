@@ -186,6 +186,7 @@ describe('project scoping', () => {
       board: true,
       write: true,
       order: true,
+      factory: true,
       dev_server: false,
       plan: true,
     });
@@ -679,6 +680,68 @@ describe('scoped plan + sequence', () => {
 
     const list = await app.inject({ method: 'GET', url: `${A}/orders` });
     expect(list.json().orders).toEqual([]);
+    await app.close();
+  });
+
+  it('starts a factory run from spec text and maps refusals to 409', async () => {
+    const host = twoProjects();
+    const app = createDashboardServer(host);
+    const source = host.sources.get('alpha')!;
+    const post = (url: string, payload?: object) =>
+      app.inject({ method: 'POST', url: `${A}/factory${url}`, ...(payload ? { payload } : {}) });
+
+    expect((await post('', { spec: ' ' })).statusCode).toBe(400);
+    const started = await post('', { spec: '# S', spec_name: 's.md', auto_approve: true });
+    expect(started.statusCode).toBe(201);
+    expect(source.startFactory).toHaveBeenCalledWith({
+      spec: '# S',
+      specName: 's.md',
+      autoApprove: true,
+    });
+    const refused = await post('/f1/approve');
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json().error).toBe('not now');
+    expect(source.factoryAction).toHaveBeenCalledWith('f1', 'approve');
+    expect((await post('/f1/delete')).statusCode).toBe(404);
+    const missing = await app.inject({ method: 'GET', url: `${A}/factory/nope` });
+    expect(missing.statusCode).toBe(404);
+    await app.close();
+  });
+});
+
+describe('pipeline', () => {
+  it('serves the overview and patches the settings of the addressed project', async () => {
+    const host = twoProjects();
+    const app = createDashboardServer(host);
+    const get = await app.inject({ method: 'GET', url: `${A}/pipeline` });
+    expect(get.statusCode).toBe(200);
+    expect(get.json()).toMatchObject({ unavailable: null, agents: [] });
+
+    const payload = { agents: { security: { enabled: true } } };
+    const patch = await app.inject({ method: 'PATCH', url: `${A}/pipeline`, payload });
+    expect(patch.statusCode).toBe(200);
+    expect(host.updatePipeline).toHaveBeenCalledWith('alpha', payload);
+
+    const list = await app.inject({ method: 'PATCH', url: `${A}/pipeline`, payload: [1] });
+    expect(list.statusCode).toBe(400);
+    vi.mocked(host.updatePipeline).mockRejectedValueOnce(new Error('bad effort'));
+    const bad = await app.inject({ method: 'PATCH', url: `${A}/pipeline`, payload });
+    expect(bad.statusCode).toBe(400);
+    expect(JSON.stringify(bad.json())).toContain('bad effort');
+    await app.close();
+  });
+
+  it('starts and stops a preview, reporting a failed start as 409', async () => {
+    const host = twoProjects();
+    const app = createDashboardServer(host);
+    const source = host.sources.get('alpha')!;
+    const url = `${A}/issues/i1/preview`;
+    const ok = await app.inject({ method: 'POST', url });
+    expect(ok.json()).toEqual({ ok: true, url: 'http://localhost:4100' });
+    vi.mocked(source.startPreview).mockResolvedValueOnce({ ok: false, error: 'exited (1)' });
+    expect((await app.inject({ method: 'POST', url })).statusCode).toBe(409);
+    expect((await app.inject({ method: 'DELETE', url })).statusCode).toBe(200);
+    expect(source.stopPreview).toHaveBeenCalledWith('i1');
     await app.close();
   });
 });

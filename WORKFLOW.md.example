@@ -140,6 +140,55 @@ plan:
   # system_prompt: |       # override the built-in read-only planning contract
   #   <role>You are ...</role>
 
+# Pipeline: what happens to a ticket when its implementer is done. Checks and independent reviewers,
+# rework, merge, release steps. Requires the claude-sdk backend. All keys optional (defaults shown).
+# The dashboard's switches write the same block under `projects[].pipeline`, which wins over this one.
+pipeline:
+  board_tickets: true        # false: only factory runs are checked
+  auto_accept: false         # true: merge a board ticket as soon as everything passes
+  # check_command: pnpm build && pnpm test   # RECOMMENDED. Symphony itself runs this before the
+  #                          # reviewers start; it must exit 0. Without it, correctness rests on
+  #                          # agents' judgement alone.
+  check_timeout_ms: 1200000
+  max_rework_rounds: 3       # rejected this often after the first try, a ticket waits for you
+  # max_ticket_cost_usd: 5   # implementer and reviewers together (default: no limit)
+  effort: high               # for every agent below without its own
+  # model: opus              # likewise (default: agent.model)
+  agents:                    # any of: enabled, model, effort, instructions (added to its prompt)
+    merge_conflict: { enabled: true }
+    verifier: { enabled: true }        # "Acceptance": every criterion against evidence
+    reviewer: { enabled: true }        # "Code review"
+    security: { enabled: false }
+    qa: { enabled: false }             # wants `preview`
+    compliance: { enabled: false }
+    accessibility: { enabled: false }
+    merge_review: { enabled: false }   # after the merge; blocks the deploy
+    incident: { enabled: true }        # after a failed post-merge check, deploy or smoke test
+    release_notes: { enabled: false }
+    auditor: { enabled: true }         # factory runs only
+    # A reviewer of your own: any other id, with instructions.
+    # money:
+    #   name: Money rules
+    #   instructions: Amounts are integer cents. Block on any float.
+    #   runs_code: false     # true: it may run things, not only read
+  # preview:                 # start a ticket's version of the application, for QA and for you
+  #   start: pnpm dev --port $PORT
+  #   url: http://localhost:$PORT
+  post_merge_check: false    # run check_command again on the merged result
+  # deploy_command: ./deploy.sh staging      # OPT-IN. Runs on the merged result, with your rights.
+  # smoke_command: ./smoke.sh                # after a deploy; failing runs rollback_command and
+  # rollback_command: ./rollback.sh          # the incident agent
+
+# Factory: hand over a specification file and get verified, merged code back (`symphony factory run
+# spec.md`, or the dashboard's Factory tab). Requires the claude-sdk backend. All keys optional
+# (defaults shown). See docs/RUNBOOK.md, "Factory".
+factory:
+  auto_approve: false        # true: build the plan without waiting for your approval
+  auto_accept: true          # false: verified tickets wait in review for your accept
+  max_audit_rounds: 2        # rounds of gap-closing tickets after the audit against the spec
+  max_tickets: 40
+  # max_total_cost_usd: 50   # pause the run at this total (default: no limit)
+
 # Root for raw tmux session logs (run.jsonl/err.log per turn), namespaced per project as
 # <logs_root>/<project_id>. Default: <tmpdir>/symphony_logs. No CLI flag — set it here, or pin an
 # individual project's own log dir with that project's `logs_root:` entry above.

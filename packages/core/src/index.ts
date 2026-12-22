@@ -9,6 +9,24 @@ export type {
   PlanTextAnchor,
 } from '@symphony/shared';
 
+export {
+  FACTORY_ACTIVE_STATUSES,
+  type FactoryDetail,
+  type FactoryRun,
+  type FactoryStatus,
+} from '@symphony/shared';
+export type {
+  IssuePipeline,
+  LiveStage,
+  PipelineAgentInfo,
+  PipelineMetrics,
+  PipelineOverview,
+  StageRecord,
+  StageStatus,
+} from '@symphony/shared';
+export type { PreviewResult } from './pipeline/previews.js';
+export type { FactoryAction, FactoryResult, StartFactoryInput } from './factory/controller.js';
+
 // config
 export {
   configSchema,
@@ -209,6 +227,7 @@ export {
   type BoardData,
   type BoardStateDTO,
   type BoardIssueDTO,
+  type BoardPipelineDTO,
   type IssueStatus,
   type IssueDetailDTO,
   type IssueActivityDTO,

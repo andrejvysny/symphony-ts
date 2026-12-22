@@ -35,6 +35,81 @@ applies config changes to ALREADY-open projects.
 
 To hack on Symphony itself instead, build from source — see [Develop](#develop) below.
 
+## The pipeline: every ticket is checked by agents that did not write it
+
+![The board with the live pipeline](./docs/images/board.png)
+
+```
+backlog ─► you assign ─► implementer ─► check command ─► reviewers, in parallel ─► merge ─► release steps
+                             ▲               │ fails          │ reject                         │ fail
+                             └── findings ───┴────────────────┘              incident agent ◄──┘
+                                 (at most 3 times, then it waits for you)       files a backlog ticket
+```
+
+Press **Assign to agent** on a backlog card (or drop it on Todo). The diagram above the board shows
+where every ticket is and who is at work; click an agent to watch it think, use tools and decide.
+
+Switch each agent on or off in the diagram or the **Agents** tab, per project, while tickets are
+moving:
+
+| When         | Agent             | Default | What it does                                                          |
+| ------------ | ----------------- | ------- | --------------------------------------------------------------------- |
+| Build        | Implementer       | always  | Writes the code and tests, fixes what the others find                 |
+| Build        | Merge conflicts   | on      | Resolves conflicts with work merged meanwhile                         |
+| Before merge | Acceptance        | on      | Runs the software, checks every acceptance criterion against evidence |
+| Before merge | Code review       | on      | Bugs, weakened tests, code that will be hard to maintain              |
+| Before merge | Security          | off     | Vulnerabilities, leaked secrets, risky dependencies                   |
+| Before merge | QA                | off     | Uses the running application (needs a preview command)                |
+| Before merge | Compliance        | off     | The repository's own rules                                            |
+| Before merge | Accessibility     | off     | WCAG 2.2 AA for changed interfaces                                    |
+| Before merge | _your own_        |         | A name and instructions are enough: **Add a reviewer**                |
+| After merge  | Post-merge review | off     | Whether the merged changes still work together                        |
+| After merge  | Incident          | on      | Diagnoses a failed check, deploy or smoke test, files a ticket        |
+| After merge  | Release notes     | off     | A short user-facing note per change                                   |
+
+- Set a **check command** (for example `pnpm build && pnpm test`). Symphony runs it itself; no agent
+  can skip it or misreport it.
+- A ticket that passes waits for your **Accept**, unless you turn on **Merge automatically**.
+- Every reviewer costs tokens on every attempt. The Agents tab shows the cost per merged ticket and
+  which reviewer sends work back. **Budget per ticket** stops one that runs away.
+- Nothing is pushed or deployed unless you give a deploy command.
+
+It needs the `claude-sdk` backend. Settings: `pipeline:` in
+[`WORKFLOW.md.example`](./WORKFLOW.md.example); operation: [`docs/RUNBOOK.md`](./docs/RUNBOOK.md).
+
+## Factory: a specification in, verified code out
+
+```bash
+cd my-repo                              # a repo registered as a project
+symphony factory run spec.md            # plan → your approval → build → verify → audit
+symphony factory run spec.md --auto-approve   # unattended; exit code 0 = complete and verified
+```
+
+```
+spec.md ─► planner ─► plan (you approve) ─► tickets with dependencies
+                                               │
+                 ┌─────────────────────────────┘
+                 ▼
+          implementer ─► the pipeline: check command, reviewers ─► merge ─► next tickets
+                 ▲             │ fails            │ rejects
+                 └── findings ─┴──────────────────┘
+                                               all merged
+                                                  ▼
+                   auditor checks every requirement ─► gaps become new tickets ─► done
+```
+
+- Tickets with no dependency between them are built in parallel in `workspace.mode: worktree`, and
+  one at a time in `single_dir`.
+- Each ticket goes through the pipeline above, with the agents you switched on. Keep **Acceptance**
+  on and set a check command: together they are what "verified" means.
+- In worktree mode the result arrives in your repository as a new branch. Your checkout is not
+  touched and nothing is pushed.
+- A run survives restarts and waits out Claude usage limits. When it cannot continue on its own, it
+  says what it needs.
+
+Also in the dashboard's **Factory** tab. Settings: `factory:` in
+[`WORKFLOW.md.example`](./WORKFLOW.md.example); operation: [`docs/RUNBOOK.md`](./docs/RUNBOOK.md).
+
 ## Layout
 
 ```
@@ -158,12 +233,12 @@ stays the single writer of each project's file store even with several projects 
 reasoning with `agent.effort` (`low…max`) / `agent.thinking` (`adaptive`/`disabled`).
 
 **One delegation per task.** Symphony delegates a task to Claude Code in a single run and lets the
-agent's own loop do everything — plan (with its TodoWrite list), implement, verify, commit, and park
+agent's own loop do everything — plan (with its task list), implement, verify, commit, and park
 for review. It does not impose its own multi-step re-prompting: `agent.max_turns` defaults to `2` (one
 delegation + at most one finish-up nudge if the agent stops early) and `agent.max_continuations` to `1`
 (a still-unfinished task is surfaced to you as **blocked** rather than looping). The agent's internal
 step budget is uncapped unless you set `agent.max_agent_steps`. The dashboard's agent drawer renders the
-agent's live TodoWrite plan as a checklist. (The multi-turn/continuation machinery stays configurable —
+agent's live task list as a checklist. (The multi-turn/continuation machinery stays configurable —
 raise the caps — for future staged execution with blockers/ordering.)
 
 **Claude runs on the in-process Agent SDK** (`backend: claude-sdk`, the default): one `query()` runs the
@@ -196,13 +271,16 @@ Symphony drives the local Claude Code defensively (all knobs live under `agent.*
   timeout, idle, process-crash, …) with a derived `retryable` bit. Permanent failures go straight to
   **blocked** for operator input; transient ones retry on a **jittered** backoff up to
   `max_failure_retries` (default 5; `0` = unlimited), then block — no more infinite retry loops.
+- **Usage limits** — when the Claude plan's limit is exhausted, dispatch waits for the reset instead of
+  blocking every ticket; the dashboard shows when work continues.
 - **Idle watchdog** — `idle_timeout_ms` (default 5m, `0` disables) kills a turn whose stream goes silent
   (hung tool / upstream stall), far faster than the 1h hard `turn_timeout_ms`. It resets on every event,
   so long-but-active tool runs survive.
 - **Resume-on-failure** — a transient failure (or a continuation) resumes the agent's CLI session on the
   next attempt **when work was already done** (a tool ran), instead of restarting cold.
 - **Fail-fast detection** — the configured agent binary is PATH-probed once at startup (with a `--help`
-  capability probe); a missing binary skips dispatch with a clear reason. `agent.command` overrides the
+  capability probe); a missing binary skips dispatch with a clear reason. The Claude backend runs this installed `claude`,
+  not the copy bundled with the Agent SDK. `agent.command` overrides the
   binary (e.g. a wrapper or non-PATH `claude`).
 - **Hermetic by default, configurable** — `setting_sources` (default `['project','local']`) and
   `strict_mcp_config` (default true) keep per-issue runs reproducible and prevent inherited host MCP

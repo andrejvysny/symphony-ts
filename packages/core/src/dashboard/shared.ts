@@ -6,7 +6,7 @@
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { NormalizedIssue } from '@symphony/shared';
+import type { IssuePipeline, NormalizedIssue } from '@symphony/shared';
 import type { SymphonyConfig } from '../config/resolve.js';
 import type { DevServerConfig } from '../config/schema.js';
 import type { OrchestratorSnapshot } from '../orchestrator/orchestrator.js';
@@ -14,6 +14,7 @@ import type { ConfigMutator } from '../workflow/store.js';
 import { sanitizeIdentifier } from '../workspace/path-safety.js';
 import type {
   BoardIssueDTO,
+  BoardPipelineDTO,
   IssueDetailDTO,
   IssueStatus,
   ProjectDevServerDTO,
@@ -56,6 +57,21 @@ export function statusOf(id: string, snap: OrchestratorSnapshot): IssueStatus {
   return 'idle';
 }
 
+function boardPipeline(p: IssuePipeline | undefined): BoardPipelineDTO | null {
+  if (!p) return null;
+  const steps = new Map(
+    p.records.filter((r) => r.round === p.round).map((r) => [r.step, r.status] as const),
+  );
+  return {
+    round: p.round,
+    reworks: p.reworks,
+    steps: [...steps].map(([step, status]) => ({ step, status })),
+    passed: p.passed === true,
+    merged: p.mergedAt !== undefined,
+    released: p.releasedAt !== undefined,
+  };
+}
+
 export function toBoardIssue(i: NormalizedIssue, snap: OrchestratorSnapshot): BoardIssueDTO {
   return {
     id: i.id,
@@ -72,6 +88,8 @@ export function toBoardIssue(i: NormalizedIssue, snap: OrchestratorSnapshot): Bo
     createdAt: i.createdAt,
     updatedAt: i.updatedAt,
     plan_status: i.plan?.status ?? null,
+    held: i.held?.reason ?? null,
+    pipeline: boardPipeline(i.pipeline),
   };
 }
 

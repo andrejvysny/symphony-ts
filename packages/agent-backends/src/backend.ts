@@ -8,7 +8,14 @@ export type AgentRunStatus =
   | 'error_budget'
   | 'blocked';
 
-export type PermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan';
+/** `auto` = Claude Code's classifier vets each action (the safer unattended alternative to bypass). */
+export type PermissionMode =
+  | 'default'
+  | 'acceptEdits'
+  | 'bypassPermissions'
+  | 'plan'
+  | 'dontAsk'
+  | 'auto';
 
 /** Claude settings layers a run may inherit. `user` = host-global ~/.claude (non-hermetic). */
 export type SettingSource = 'user' | 'project' | 'local';
@@ -53,6 +60,8 @@ export interface RunOptions {
    * incl. the tmux path. Omit/empty for the default account.
    */
   env?: Record<string, string>;
+  /** SDK `sandbox` settings, passed through verbatim (claude-sdk only). */
+  sandbox?: Record<string, unknown>;
   /** CLI: pass `--strict-mcp-config` so only `mcpConfig` servers load (default true → hermetic). */
   strictMcpConfig?: boolean;
   /** Stream partial-message deltas (live text) where the build supports it. Default false. */
@@ -97,6 +106,8 @@ export interface RunResult {
    * Absent on success. The orchestrator routes non-retryable failures straight to `blocked`.
    */
   retryable?: boolean;
+  /** Epoch ms when a usage limit resets — wait until then; it does not count as a failed attempt. */
+  retryAt?: number;
 }
 
 /** Normalized streaming event vocabulary every backend maps onto. */

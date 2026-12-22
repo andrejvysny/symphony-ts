@@ -1,8 +1,11 @@
 import type {
   AgentEffort,
   Blocker,
+  FactoryRun,
   Hold,
   IssueComplexity,
+  IssueFactory,
+  IssuePipeline,
   IssuePlan,
   IssueStateRef,
   IssueUsage,
@@ -70,6 +73,9 @@ export interface CreateIssueInput {
   model?: string;
   effort?: AgentEffort;
   complexity?: IssueComplexity;
+  labels?: string[];
+  /** Factory metadata (tickets created from a spec). */
+  factory?: IssueFactory;
 }
 
 /** Optional write capability — used by the `ticket create` command and the dashboard. */
@@ -138,6 +144,10 @@ export interface IssuePatch {
   held?: Hold | null;
   /** Warm-resume checkpoint; null clears it. Orchestrator-written. */
   resume?: ResumeCheckpoint | null;
+  /** Factory metadata (full replacement). Factory-controller-written. */
+  factory?: IssueFactory;
+  /** Checks and reviews (full replacement). Pipeline-written. */
+  pipeline?: IssuePipeline;
 }
 
 export interface UploadInput {
@@ -251,6 +261,28 @@ export function supportsOrderStore(t: Tracker): t is Tracker & OrderStore {
     typeof o.getOrder === 'function' &&
     typeof o.listOrders === 'function'
   );
+}
+
+/**
+ * Factory-run persistence: the run artifact plus the immutable snapshot of its specification.
+ * Feature-gated on {@link supportsFactoryStore}.
+ */
+export interface FactoryStore {
+  updateFactory(
+    runId: string,
+    fn: (prev: FactoryRun | undefined) => FactoryRun,
+  ): Promise<FactoryRun>;
+  getFactory(runId: string): Promise<FactoryRun | null>;
+  /** All factory runs of the project, newest first. */
+  listFactories(): Promise<FactoryRun[]>;
+  /** Store the spec snapshot; returns its absolute path ('' when not file-backed). */
+  writeFactorySpec(runId: string, spec: string): Promise<string>;
+  readFactorySpec(runId: string): Promise<string | null>;
+}
+
+export function supportsFactoryStore(t: Tracker): t is Tracker & FactoryStore {
+  const f = t as Partial<FactoryStore>;
+  return typeof f.updateFactory === 'function' && typeof f.writeFactorySpec === 'function';
 }
 
 /** A single change in an issue's history (created, state move, field edit, …). */

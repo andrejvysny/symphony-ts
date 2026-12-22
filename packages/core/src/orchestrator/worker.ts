@@ -56,7 +56,14 @@ export type CompletedDisposition = 'terminal' | 'nonactive' | 'exhausted';
 export type WorkerOutcome =
   | { kind: 'completed'; disposition: CompletedDisposition }
   | { kind: 'blocked'; reason: string }
-  | { kind: 'failed'; error: string; category?: ErrorCategory; retryable?: boolean }
+  | {
+      kind: 'failed';
+      error: string;
+      category?: ErrorCategory;
+      retryable?: boolean;
+      /** Epoch ms a usage limit resets: wait until then (not counted as a failed attempt). */
+      retryAt?: number;
+    }
   | { kind: 'aborted' };
 
 export interface WorkerDeps {
@@ -187,6 +194,7 @@ export async function runWorker(deps: WorkerDeps, ctx: WorkerContext): Promise<W
         runOpts.allowedTools = config.agent.allowed_tools;
       if (config.agent.disallowed_tools !== undefined)
         runOpts.disallowedTools = config.agent.disallowed_tools;
+      if (config.agent.sandbox !== undefined) runOpts.sandbox = config.agent.sandbox;
       if (deps.mcpConfig !== undefined) runOpts.mcpConfig = deps.mcpConfig;
       // Per-project Claude account selection (CLAUDE_CONFIG_DIR + any env), project-overrides-global.
       const agentEnv = resolveAgentEnv(config);
@@ -255,6 +263,7 @@ export async function runWorker(deps: WorkerDeps, ctx: WorkerContext): Promise<W
             ...(turnResult.errorCategory !== undefined
               ? { category: turnResult.errorCategory }
               : {}),
+            ...(turnResult.retryAt !== undefined ? { retryAt: turnResult.retryAt } : {}),
             // A budget stop is a hard cap → never retry, regardless of the classifier.
             retryable:
               turnResult.status === 'error_budget' ? false : (turnResult.retryable ?? true),

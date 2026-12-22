@@ -1,14 +1,24 @@
-import { useState } from 'preact/hooks';
+import { useMemo, useState } from 'preact/hooks';
 import type {
   BoardData,
   BoardIssueDTO,
   BoardStateDTO,
+  PipelineOverview,
   RuntimeInfo,
   SessionInfo,
   SnapshotBlocked,
   SnapshotRetry,
 } from './api.js';
-import { eta, fmtShort, isTerminalState, LiveDot, priorityLabel, StatusPill } from './util.js';
+import { gateProgress, liveFor, stepName, type Placed } from './pipeline-model.js';
+import {
+  dur,
+  eta,
+  isTerminalState,
+  LiveDot,
+  priorityLabel,
+  relTime,
+  secondsSince,
+} from './util.js';
 
 /** Live signals joined onto board issues by issue_id. */
 export interface Live {
@@ -16,19 +26,48 @@ export interface Live {
   blocked: Map<string, SnapshotBlocked>;
   retry: Map<string, SnapshotRetry>;
   meta: RuntimeInfo | null;
+  pipeline: PipelineOverview | null;
+  /** Where each ticket stands. */
+  placed: Map<string, Placed>;
   now: number;
 }
 
-export function Board(props: {
-  board: BoardData;
-  live: Live;
+interface CardActions {
   onMove: (issueId: string, stateId: string) => void;
   onOpen: (issue: BoardIssueDTO) => void;
   onUnblock: (issueId: string) => void;
-  onOpenAgent: (issueId: string) => void;
-  onAdd: (stateId: string) => void;
-}) {
+  /** A ticket id (implementer) or a stage key. */
+  onOpenAgent: (key: string) => void;
+  /** Hand a backlog ticket to the implementer. */
+  onAssign: (issue: BoardIssueDTO) => void;
+  /** Merge and close a ticket that waits for the operator. */
+  onAccept: (issue: BoardIssueDTO) => void;
+  onHover: (issueId: string | null) => void;
+}
+
+/** Does a ticket match what was typed? Every word has to appear somewhere. */
+export function matches(issue: BoardIssueDTO, query: string): boolean {
+  const text = [issue.identifier, issue.title, issue.type ?? '', ...issue.labels]
+    .join(' ')
+    .toLowerCase();
+  return query
+    .toLowerCase()
+    .split(/\s+/)
+    .every((w) => text.includes(w));
+}
+
+export function Board(
+  props: {
+    board: BoardData;
+    live: Live;
+    /** Only tickets matching this, and only those waiting for the operator. */
+    query: string;
+    onlyYou: boolean;
+    onAdd: (stateId: string) => void;
+  } & CardActions,
+) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [dragging, setDragging] = useState(false);
   // Visible lanes = backlog + active + review (from runtime config). Done (completed) collapses to a
   // rail; Cancelled — and any legacy non-lane state like Rework/Merging — is hidden from the board.
   const meta = props.live.meta;
@@ -38,8 +77,23 @@ export function Board(props: {
   const isLane = (s: BoardStateDTO) => (laneNames ? laneNames.has(s.name) : !isTerminalState(s));
   const lanes = props.board.states.filter((s) => isLane(s) && !isTerminalState(s));
   const rails = props.board.states.filter((s) => s.type === 'completed');
-  const collapsed = rails.filter((s) => !expanded.has(s.id));
-  const openTerminals = rails.filter((s) => expanded.has(s.id));
+  const filtering = props.query.trim() !== '' || props.onlyYou;
+  // Something searched for may well be finished, so a search opens the rails that contain it.
+  const issuesIn = useMemo(() => {
+    const m = new Map<string, BoardIssueDTO[]>();
+    for (const [name, list] of Object.entries(props.board.columns))
+      m.set(
+        name,
+        list.filter(
+          (i) =>
+            matches(i, props.query) &&
+            (!props.onlyYou || props.live.placed.get(i.id)?.at.state === 'you'),
+        ),
+      );
+    return (name: string) => m.get(name) ?? [];
+  }, [props.board, props.query, props.onlyYou, props.live.placed]);
+  const isOpen = (s: BoardStateDTO) =>
+    expanded.has(s.id) || (filtering && issuesIn(s.name).length > 0);
   const toggle = (id: string) =>
     setExpanded((e) => {
       const next = new Set(e);
@@ -47,149 +101,144 @@ export function Board(props: {
       return next;
     });
 
-  // States returned by the tracker, plus any column the board grouped under an
-  // unknown state name (so issues are never silently dropped from the UI).
+  // Any column the board grouped under an unknown state name, so issues are never silently dropped.
   const known = new Set(props.board.states.map((s) => s.name));
   const extras = Object.keys(props.board.columns).filter(
-    (name) => !known.has(name) && (props.board.columns[name]?.length ?? 0) > 0,
+    (name) => !known.has(name) && (props.board.columns[name] ?? []).length > 0,
+  );
+  const lane = (
+    state: BoardStateDTO,
+    over: { onCollapse?: () => void; droppable?: boolean } = {},
+  ) => (
+    <Lane
+      {...props}
+      key={state.id}
+      state={state}
+      issues={issuesIn(state.name)}
+      dragging={dragging}
+      filtering={filtering}
+      {...over}
+    />
   );
 
   return (
-    <div class="board" data-test="board">
-      {lanes.map((s) => (
-        <Lane key={s.id} state={s} issues={props.board.columns[s.name] ?? []} {...props} />
-      ))}
-      {openTerminals.map((s) => (
-        <Lane
-          key={s.id}
-          state={s}
-          issues={props.board.columns[s.name] ?? []}
-          onCollapse={() => toggle(s.id)}
-          {...props}
-        />
-      ))}
-      {extras.map((name) => (
-        <Lane
-          key={`extra-${name}`}
-          state={{ id: name, name, type: 'unstarted', position: 999 }}
-          issues={props.board.columns[name] ?? []}
-          droppable={false}
-          {...props}
-        />
-      ))}
-      {collapsed.length > 0 && (
+    <div
+      class="board"
+      data-test="board"
+      onDragStart={() => setDragging(true)}
+      onDragEnd={() => setDragging(false)}
+      onDrop={() => setDragging(false)}
+    >
+      {lanes.map((s) => lane(s))}
+      {rails.filter(isOpen).map((s) => lane(s, { onCollapse: () => toggle(s.id) }))}
+      {extras.map((name) =>
+        lane({ id: name, name, type: 'unstarted', position: 999 }, { droppable: false }),
+      )}
+      {rails.some((s) => !isOpen(s)) && (
         <div class="rails">
-          {collapsed.map((s) => (
-            <Rail
-              key={s.id}
-              state={s}
-              count={(props.board.columns[s.name] ?? []).length}
-              onClick={() => toggle(s.id)}
-            />
-          ))}
+          {rails
+            .filter((s) => !isOpen(s))
+            .map((s) => (
+              <button
+                key={s.id}
+                class="rail done"
+                data-test={`rail-${s.name}`}
+                title={`Show ${s.name}`}
+                onClick={() => toggle(s.id)}
+              >
+                <span class="n">{(props.board.columns[s.name] ?? []).length}</span>
+                <span class="lbl">{s.name}</span>
+              </button>
+            ))}
         </div>
       )}
     </div>
   );
 }
 
-function Rail(props: { state: BoardStateDTO; count: number; onClick: () => void }) {
-  const done = props.state.type === 'completed';
-  return (
-    <div
-      class={`rail${done ? ' done' : ''}`}
-      data-test={`rail-${props.state.name}`}
-      title="click to expand"
-      onClick={props.onClick}
-    >
-      <span class={`n${props.count === 0 ? ' zero' : ''}`}>{props.count}</span>
-      <span class="lbl">{props.state.name}</span>
-    </div>
-  );
-}
-
-function Lane(props: {
-  state: BoardStateDTO;
-  issues: BoardIssueDTO[];
-  live: Live;
-  onMove: (issueId: string, stateId: string) => void;
-  onOpen: (issue: BoardIssueDTO) => void;
-  onUnblock: (issueId: string) => void;
-  onOpenAgent: (issueId: string) => void;
-  onAdd: (stateId: string) => void;
-  onCollapse?: () => void;
-  droppable?: boolean;
-}) {
+function Lane(
+  props: {
+    state: BoardStateDTO;
+    issues: BoardIssueDTO[];
+    live: Live;
+    dragging: boolean;
+    filtering: boolean;
+    onAdd: (stateId: string) => void;
+    onCollapse?: () => void;
+    droppable?: boolean;
+  } & CardActions,
+) {
   const [over, setOver] = useState(false);
-  const hasRunning = props.issues.some((i) => i.status === 'running');
-  const hasBlocked = props.issues.some((i) => i.status === 'blocked');
-  const started = props.state.type === 'started';
-  const wide = hasRunning || hasBlocked;
-  const tone = hasRunning ? 'active' : hasBlocked ? 'blocked' : started ? 'review' : '';
+  const { state, live } = props;
+  const meta = live.meta;
+  const hasRunning = props.issues.some((i) => live.placed.get(i.id)?.at.state === 'live');
   const empty = props.issues.length === 0;
   const droppable = props.droppable !== false;
+  const isBacklog = state.name === meta?.backlog_state;
+  const isEntry = state.name === meta?.active_states[0];
+  const hint = isBacklog
+    ? 'Tickets nobody works on yet.'
+    : isEntry
+      ? 'Drop a ticket here to assign it to an agent.'
+      : state.name === meta?.review_state
+        ? 'Finished work is checked and reviewed here.'
+        : state.name === meta?.in_progress_state
+          ? 'What agents are implementing.'
+          : '';
 
   return (
-    <section class={`lane${wide ? ' wide' : ''}`} data-test={`col-${props.state.name}`}>
+    <section
+      class={`lane${empty && !props.dragging ? ' slim' : ''}`}
+      data-test={`col-${state.name}`}
+      aria-label={state.name}
+    >
       <div class="lane-head">
-        <div class={`name${hasRunning ? ' hot' : ''}`}>
-          {hasRunning ? <LiveDot /> : <span class="swatch" style={swatch(props.state)} />}
-          <span>{props.state.name}</span>
-        </div>
-        <div style="display:flex;align-items:center;gap:6px">
-          <span class={`lane-count${hasRunning || hasBlocked ? ' hot' : ''}`}>
-            {props.issues.length}
-          </span>
+        <h2 class={`name${hasRunning ? ' hot' : ''}`}>
+          {hasRunning ? <LiveDot /> : <span class="swatch" style={swatch(state)} />}
+          <span>{state.name}</span>
+          <span class="lane-count">{props.issues.length}</span>
+        </h2>
+        <span class="lane-tools">
+          {(isBacklog || isEntry) && (
+            <button
+              class="lane-btn"
+              data-test="add-card"
+              title={isEntry ? 'New ticket, assigned at once' : `New ticket in ${state.name}`}
+              aria-label={`New ticket in ${state.name}`}
+              onClick={() => props.onAdd(state.id)}
+            >
+              +
+            </button>
+          )}
           {props.onCollapse && (
-            <button class="lane-collapse" title="collapse" onClick={props.onCollapse}>
+            <button class="lane-btn" title="Collapse" onClick={props.onCollapse}>
               ⟨
             </button>
           )}
-        </div>
+        </span>
       </div>
       <div
-        class={`lane-body ${tone}${over ? ' dragover' : ''}${empty && !droppable ? ' empty-pad' : ''}`}
-        onDragOver={
-          droppable
-            ? (e) => {
-                e.preventDefault();
-                setOver(true);
-              }
-            : undefined
-        }
-        onDragLeave={droppable ? () => setOver(false) : undefined}
-        onDrop={
-          droppable
-            ? (e) => {
-                e.preventDefault();
-                setOver(false);
-                const id = e.dataTransfer?.getData('text/plain');
-                if (id) props.onMove(id, props.state.id);
-              }
-            : undefined
-        }
+        class={`lane-body${over ? ' dragover' : ''}`}
+        onDragOver={(e) => {
+          if (!droppable) return;
+          e.preventDefault();
+          setOver(true);
+        }}
+        onDragLeave={() => setOver(false)}
+        onDrop={(e) => {
+          if (!droppable) return;
+          e.preventDefault();
+          setOver(false);
+          const id = e.dataTransfer?.getData('text/plain');
+          if (id) props.onMove(id, state.id);
+        }}
       >
-        {empty && !droppable && <span class="empty">none</span>}
+        {props.dragging && isEntry && <div class="drop-hint">Drop to assign to an agent</div>}
         {props.issues.map((i) => (
-          <Card
-            key={i.id}
-            issue={i}
-            live={props.live}
-            started={started}
-            onOpen={props.onOpen}
-            onUnblock={props.onUnblock}
-            onOpenAgent={props.onOpenAgent}
-          />
+          <Card key={i.id} issue={i} {...props} />
         ))}
-        {droppable && (
-          <button
-            class="ghost-card"
-            data-test="add-card"
-            title={`New ticket in ${props.state.name}`}
-            onClick={() => props.onAdd(props.state.id)}
-          >
-            <span class="ghost-plus">+</span> Add new
-          </button>
+        {empty && !props.dragging && (
+          <p class="lane-hint">{props.filtering ? 'No match here.' : hint}</p>
         )}
       </div>
     </section>
@@ -201,169 +250,172 @@ function swatch(s: BoardStateDTO) {
 }
 
 const PLAN_BADGE: Record<string, string> = {
+  queued: 'plan queued',
   planning: 'planning…',
-  awaiting_input: 'needs input',
+  awaiting_input: 'plan needs input',
   ready: 'plan ready',
-  approved: 'approved',
+  approved: 'plan approved',
   failed: 'plan failed',
 };
 
-function Card(props: {
-  issue: BoardIssueDTO;
-  live: Live;
-  started: boolean;
-  onOpen: (issue: BoardIssueDTO) => void;
-  onUnblock: (issueId: string) => void;
-  onOpenAgent: (issueId: string) => void;
-}) {
+function Card(props: { issue: BoardIssueDTO; live: Live } & CardActions) {
   const i = props.issue;
-  const session = props.live.sessions.get(i.id);
-  const blocked = props.live.blocked.get(i.id);
-  const retry = props.live.retry.get(i.id);
-  const branchPrefix = props.live.meta?.branch_prefix ?? 'symphony/';
-  const maxTurns = props.live.meta?.max_turns;
-  const maxCont = props.live.meta?.max_continuations ?? 0;
-  // The Plan track is offered on Backlog tickets only (read-only planning before implementation).
-  const isBacklog = !!props.live.meta && i.state === props.live.meta.backlog_state;
+  const { live } = props;
+  const session = live.sessions.get(i.id);
+  const retry = live.retry.get(i.id);
+  const at = live.placed.get(i.id)?.at;
+  const isBacklog = !!live.meta && i.state === live.meta.backlog_state;
+  const stages = liveFor(live.pipeline, i.id);
+  const inReview = i.state === live.meta?.review_state;
+  const prio = priorityLabel(i.priority);
+  // `rework` is a state of its own (see the note), not a label somebody chose.
+  const labels = i.labels.filter((l) => l !== 'rework').slice(0, 3);
+  const accept = inReview && at?.state === 'you' && !i.held;
+  const reworks = i.pipeline?.reworks ?? 0;
 
-  const open = () => props.onOpen(i);
-  const stop = (e: Event) => e.stopPropagation();
+  const act = (fn: () => void) => (e: Event) => {
+    e.stopPropagation();
+    fn();
+  };
 
   return (
-    <div
-      class={`card ${i.status}`}
+    <article
+      class={`card ${at?.state ?? 'rest'}`}
       data-test="card"
       data-issue={i.id}
       draggable
-      onClick={open}
+      tabIndex={0}
+      aria-label={`${i.identifier} ${i.title}`}
+      onClick={() => props.onOpen(i)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && e.target === e.currentTarget) props.onOpen(i);
+      }}
+      onMouseEnter={() => props.onHover(i.id)}
+      onMouseLeave={() => props.onHover(null)}
       onDragStart={(e) => e.dataTransfer?.setData('text/plain', i.id)}
     >
       <div class="card-top">
         <span class="card-id">{i.identifier}</span>
-        <span class="card-top-right">
-          {i.rank !== null && (
-            <span class="pill seq" title={`sequence position #${i.rank + 1}`}>
-              #{i.rank + 1}
-            </span>
-          )}
-          {i.labels.includes('rework') && (
-            <span class="pill rework" title="sent back for rework">
-              rework
-            </span>
-          )}
-          {i.status !== 'idle' && <StatusPill status={i.status} />}
-        </span>
+        {i.rank !== null && (
+          <span class="tag2" title="Position in the dispatch order">
+            #{i.rank + 1}
+          </span>
+        )}
+        <span class="fill" />
+        {reworks > 0 && (
+          <span class="tag2 warn" title={`Sent back with findings ${reworks}×`}>
+            attempt {i.pipeline!.round}
+          </span>
+        )}
+        {prio && <span class={`tag2 prio-${i.priority}`}>{prio}</span>}
       </div>
       <span class="card-title">{i.title}</span>
 
-      {i.blocked_by.length > 0 && (
-        <div class="card-deps" title={`blocked by ${i.blocked_by.join(', ')}`}>
-          <span class="dep-icon">⛓</span> needs {i.blocked_by.join(', ')}
-        </div>
+      {i.pipeline && live.pipeline && !isBacklog && (inReview || reworks > 0) && (
+        <Steps issue={i} overview={live.pipeline} />
       )}
 
-      {i.status === 'running' && session && (
-        <>
-          {session.last_action && (
-            <div
-              class="action"
-              title={session.last_action}
-              onClick={(e) => {
-                stop(e);
-                props.onOpenAgent(i.id);
-              }}
+      {session && (
+        <button
+          class="card-live"
+          title="Watch the implementer"
+          onClick={act(() => props.onOpenAgent(i.id))}
+        >
+          <LiveDot />
+          <span class="what">{session.last_action ?? 'Starting…'}</span>
+          <span class="t">{dur(secondsSince(session.started_at, live.now))}</span>
+        </button>
+      )}
+      {stages.map((s) => (
+        <button
+          key={s.key}
+          class="card-live"
+          title="Watch it work"
+          onClick={act(() => props.onOpenAgent(s.key))}
+        >
+          <LiveDot />
+          <span class="what">{stepName(s.step, live.pipeline!.agents)}</span>
+          <span class="t">{dur(secondsSince(s.startedAt, live.now))}</span>
+        </button>
+      ))}
+
+      {at && (at.state === 'you' || at.state === 'queued') && (
+        <p class={`card-note ${at.state}`}>
+          {i.status === 'blocked'
+            ? (live.blocked.get(i.id)?.reason ?? at.note)
+            : i.status === 'retrying' && retry
+              ? `Attempt ${retry.attempt} starts in ${eta(retry.due_at, live.now)}`
+              : at.note}
+        </p>
+      )}
+
+      {(isBacklog || accept || i.status === 'blocked') && (
+        <div class="card-actions">
+          {isBacklog && (
+            <button
+              class="btn xs"
+              data-test="assign"
+              title="Hand this ticket to an agent to implement"
+              onClick={act(() => props.onAssign(i))}
             >
-              ↳ {session.last_action}
-              <span class="caret">▍</span>
-            </div>
+              Assign to agent
+            </button>
           )}
-          <div class="chips">
-            <span class="chip">
-              turn {session.turn_count}
-              {maxTurns ? `/${maxTurns}` : ''}
-            </span>
-            {session.continuation_count > 0 && (
-              <span class="chip">↻ {session.continuation_count}</span>
-            )}
-            {session.tmux_session ? (
-              <span class="chip tmux">⧉ tmux:{session.issue_identifier}</span>
-            ) : (
-              <span class="chip dim">{session.backend}</span>
-            )}
-          </div>
-        </>
-      )}
-
-      {i.status === 'blocked' && (
-        <>
-          {blocked && <div class="card-note">{blocked.reason}</div>}
-          {maxCont > 0 && (
-            <div class="chips">
-              <span class="chip cap">↻ {maxCont} cap</span>
-            </div>
+          {accept && (
+            <button
+              class="btn xs primary"
+              data-test="card-accept"
+              title="Merge the work and close the ticket"
+              onClick={act(() => props.onAccept(i))}
+            >
+              Accept
+            </button>
           )}
-          <button
-            class="btn sm ghost"
-            data-test="unblock"
-            onClick={(e) => {
-              stop(e);
-              props.onUnblock(i.id);
-            }}
-          >
-            Unblock
-          </button>
-        </>
-      )}
-
-      {i.status === 'retrying' && retry && (
-        <div class="chips">
-          <span class="chip retry">retry {retry.attempt}</span>
-          <span class="chip plain">backoff {eta(retry.due_at, props.live.now)}</span>
-        </div>
-      )}
-
-      {i.status === 'idle' && (
-        <>
-          {props.started && (
-            <div class="chips">
-              <span class="chip dim">
-                {branchPrefix}
-                {i.identifier}
-              </span>
-            </div>
+          {i.status === 'blocked' && (
+            <button class="btn xs" data-test="unblock" onClick={act(() => props.onUnblock(i.id))}>
+              Unblock
+            </button>
           )}
           {isBacklog && i.plan_status && (
-            <div class="card-plan">
-              <span class={`plan-badge ${i.plan_status}`}>{PLAN_BADGE[i.plan_status]}</span>
-            </div>
+            <span class={`plan-badge ${i.plan_status}`}>{PLAN_BADGE[i.plan_status]}</span>
           )}
-          <CardMeta issue={i} />
-        </>
+        </div>
       )}
-    </div>
+
+      {(labels.length > 0 || i.type) && (
+        <div class="card-meta">
+          {i.type && <span>{i.type}</span>}
+          {labels.map((l) => (
+            <span key={l}>{l}</span>
+          ))}
+          <span class="fill" />
+          <span>{relTime(i.updatedAt ?? i.createdAt)}</span>
+        </div>
+      )}
+    </article>
   );
 }
 
-function CardMeta(props: { issue: BoardIssueDTO }) {
-  const i = props.issue;
-  const prio = priorityLabel(i.priority);
-  const ts = i.updatedAt ?? i.createdAt;
-  // `rework` is rendered as a prominent badge in card-top, not as a generic label chip.
-  const labels = i.labels.filter((l) => l !== 'rework');
-  if (!prio && labels.length === 0 && !ts) return null;
+const STEP_TEXT = {
+  live: 'at work',
+  todo: 'not yet',
+  passed: 'passed',
+  failed: 'rejected',
+  error: 'could not finish',
+  skipped: 'skipped',
+} as const;
+
+/** The checks of the current attempt as a row of small bars. */
+function Steps(props: { issue: BoardIssueDTO; overview: PipelineOverview }) {
+  const steps = gateProgress(props.issue, props.overview);
+  const text = steps
+    .map((s) => `${stepName(s.step, props.overview.agents)}: ${STEP_TEXT[s.state]}`)
+    .join('\n');
   return (
-    <>
-      {(prio || labels.length > 0) && (
-        <div class="chips">
-          {prio && <span class="chip dim">{prio}</span>}
-          {labels.slice(0, 3).map((l) => (
-            <span class="chip dim" key={l}>
-              {l}
-            </span>
-          ))}
-        </div>
-      )}
-      {ts && <span class="card-ts">upd {fmtShort(ts)}</span>}
-    </>
+    <div class="steps" role="img" aria-label={text.replaceAll('\n', ', ')} title={text}>
+      {steps.map((s) => (
+        <i key={s.step} class={s.state} />
+      ))}
+    </div>
   );
 }

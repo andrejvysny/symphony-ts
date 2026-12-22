@@ -7,7 +7,7 @@ import type {
 import type { ErrorCategory, NormalizedIssue } from '@symphony/shared';
 import type { SymphonyConfig } from './config/resolve.js';
 import { parseConfig, resolveConfig } from './config/resolve.js';
-import type { IWorkspaceManager, Workspace } from './workspace/manager.js';
+import type { BaseUpdate, IWorkspaceManager, TreeState, Workspace } from './workspace/manager.js';
 
 export function makeIssue(partial: Partial<NormalizedIssue> & { id: string }): NormalizedIssue {
   return {
@@ -27,6 +27,7 @@ export function makeIssue(partial: Partial<NormalizedIssue> & { id: string }): N
     ...(partial.model !== undefined ? { model: partial.model } : {}),
     ...(partial.effort !== undefined ? { effort: partial.effort } : {}),
     ...(partial.complexity !== undefined ? { complexity: partial.complexity } : {}),
+    ...(partial.factory !== undefined ? { factory: partial.factory } : {}),
   };
 }
 
@@ -45,6 +46,8 @@ export function testConfig(overrides: Record<string, unknown> = {}): SymphonyCon
       persist_run_log: false,
       ...((overrides['agent'] as object) ?? {}),
     },
+    ...(overrides['pipeline'] ? { pipeline: overrides['pipeline'] } : {}),
+    ...(overrides['factory'] ? { factory: overrides['factory'] } : {}),
     polling: { interval_ms: 1000, ...((overrides['polling'] as object) ?? {}) },
   };
   return resolveConfig(parseConfig(raw), '/tmp');
@@ -85,6 +88,46 @@ export class FakeWorkspaceManager implements IWorkspaceManager {
   async cleanup(issue: NormalizedIssue): Promise<void> {
     this.cleaned.push(issue.id);
   }
+
+  // ---- factory ----
+  /** Reason `updateFromBase` reports a conflict for, by issue id (one-shot). */
+  readonly baseConflicts = new Map<string, string>();
+  tree: TreeState = { head: 'h1', changes: '' };
+  /** One-shot results for `containsBase`; empty = up to date. */
+  behindBase = 0;
+  delivered: string[] = [];
+  syncError: string | null = null;
+
+  async syncBase(): Promise<string | null> {
+    return this.syncError;
+  }
+  readonly restored: string[] = [];
+  async restore(ws: Workspace): Promise<void> {
+    this.restored.push(ws.path);
+  }
+  async updateFromBase(issue: NormalizedIssue): Promise<BaseUpdate> {
+    const reason = this.baseConflicts.get(issue.id);
+    this.baseConflicts.delete(issue.id);
+    return reason === undefined
+      ? { conflict: false, base: 'main' }
+      : { conflict: true, reason, base: 'main' };
+  }
+  async containsBase(): Promise<boolean> {
+    if (this.behindBase === 0) return true;
+    this.behindBase -= 1;
+    return false;
+  }
+  async treeState(): Promise<TreeState> {
+    return this.tree;
+  }
+  async createReview(key: string): Promise<Workspace> {
+    return { path: `/tmp/fake-ws/${key}`, branch: 'main', created: true };
+  }
+  async removeReview(): Promise<void> {}
+  async deliver(branch: string): Promise<string | null> {
+    this.delivered.push(branch);
+    return branch;
+  }
 }
 
 export type ScriptedTurn =
@@ -95,6 +138,7 @@ export type ScriptedTurn =
       error?: string;
       category?: ErrorCategory;
       retryable?: boolean;
+      retryAt?: number;
       /** Emit a tool_use before failing, so the run registers a side-effect (gates resume-on-failure). */
       sideEffect?: boolean;
     };
@@ -162,6 +206,7 @@ export class MockBackend implements CodingAgentBackend {
         error: turn.error ?? turn.status,
         ...(turn.category !== undefined ? { errorCategory: turn.category } : {}),
         ...(turn.retryable !== undefined ? { retryable: turn.retryable } : {}),
+        ...(turn.retryAt !== undefined ? { retryAt: turn.retryAt } : {}),
       };
       yield {
         type: 'turn_failed',

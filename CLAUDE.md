@@ -76,6 +76,23 @@ behind one `CodingAgentBackend` interface — Claude Agent SDK and a CLI stream-
   resume). The plan persists on the issue's optional `plan` field (`PlanStore` tracker capability,
   text-quote-anchored comments). Approve moves Backlog→entry-lane and `builder.build()` injects the
   approved plan into the implementation prompt. UI: `apps/dashboard/client/src/plan.tsx`.
+- **Pipeline** (`packages/core/src/pipeline/`, claude-sdk only): judges every ticket whose implementer
+  moved it to `review_state`: `check` (mergeable + `pipeline.check_command`), then all enabled
+  reviewers in parallel, then accept, rework or hold; after the merge the optional release steps
+  (`post_check`, `merge_review`, `deploy`, `smoke`, `rollback`, `incident`, `release_notes`).
+  `PipelineController.tick()` runs inside the poll cycle, before the factory's. State is the issue's
+  `pipeline` field (`IssuePipeline`, `@symphony/shared`). `agents.ts` = the roster (built-ins + the
+  operator's own), `stages.ts` = sessions on the plan slot pool (keys `review:<agent>:<issue>`,
+  `check:<issue>`, `release:<issue>`), `command.ts` runs operator commands, `previews.ts` runs a
+  ticket's application. Prompts: `prompt/pipeline-prompt.ts`. API: `GET|PATCH /projects/:id/pipeline`,
+  `POST|DELETE …/issues/:id/preview`. The PATCH writes `projects[].pipeline` in the global file.
+- **Factory** (`packages/core/src/factory/`, claude-sdk only): one specification → plan → tickets →
+  pipeline → audit. `FactoryController` is a durable state machine (`FactoryRun`, stored by the
+  `FactoryStore` tracker capability at `<projectDir>/factory/<runId>/`); its `tick()` runs inside the
+  orchestrator's poll cycle and all writes go through `enqueue()`. Its tickets are ordinary ones; only
+  the planner and the auditor are its own stages, reporting through
+  `agent-backends/src/mcp/sdk-factory-tools.ts`. Surfaces: `apps/cli/src/factory.ts`,
+  `routes/factory.ts`, `client/src/factory.tsx`.
 - `packages/core/src/workspace` — git worktrees off one shared clone, hooks, path-safety invariants.
 - `packages/core/src/config` + `workflow` — zod schema, `$VAR`/`~` resolution, WorkflowStore hot-reload
   (1s stat-poll, last-known-good on bad reload).
@@ -84,7 +101,8 @@ behind one `CodingAgentBackend` interface — Claude Agent SDK and a CLI stream-
   the per-issue `WORKFLOW.md` body via Liquid, plus continuation guidance). `agent.effort`/
   `agent.thinking` tune reasoning depth.
 - `apps/dashboard` — fastify JSON API (`src/server.ts`, routes split under `src/routes/`) + a
-  **Preact + Vite SPA** (`client/`: kanban `board`, `projects` switcher, `settings`, `agents`,
+  **Preact + Vite SPA** (`client/`: `pipeline` (live diagram; `pipeline-model.ts` decides where a
+  ticket is), kanban `board`, `agent-drawer` + `agent-log`, `ticket-progress`, `projects` switcher, `settings`, `agents`,
   `modals`) served from `dist`. Every per-project route is scoped under `/api/v1/projects/:projectId/…`
   (state, meta, capabilities, board, issues, plan, orders, sessions, dev-server); host-level routes
   (`/api/v1/system`, `/capabilities`, `/activity`, `/settings`, `/usage-limits`, `/events`, the
@@ -131,7 +149,7 @@ behind one `CodingAgentBackend` interface — Claude Agent SDK and a CLI stream-
   is not applied there).
 - The orchestrator is **mostly** read-only on the tracker — the agent moves tickets via the semantic
   tracker tools and may only set active + `review_state`, never a terminal state. The orchestrator
-  itself writes the tracker in six narrow spots: `markInProgressOnPickup` (entry-lane → In Progress on
+  itself writes the tracker in six narrow spots (plus the pipeline and the factory, below): `markInProgressOnPickup` (entry-lane → In Progress on
   dispatch, awaited), `finalizeTerminal` (worktree-mode merge-on-accept comment),
   `migrateDroppedStates` (one-time Rework/Merging → In Progress), `persistUsage` (cumulative
   per-task token/cost usage written onto the issue's `usage` field on every worker exit — best-effort),
@@ -192,7 +210,7 @@ default_profile` — the floor, threaded into the executor) via the atomic
 - **One delegation per task is the default.** `agent.max_turns` (default 2) is Symphony's per-task
   RE-PROMPT budget — turn 1 is the full delegation; turn 2 (only if the agent stops while the issue is
   still active) is a single finish-up nudge via `PromptBuilder.continuation`. The agent's OWN agentic
-  loop (planning/TodoWrite/tool calls) is uncapped per turn unless `agent.max_agent_steps` is set
+  loop (planning/tool calls) is uncapped per turn unless `agent.max_agent_steps` is set
   (maps to the SDK's `maxTurns`; `runOpts.maxTurns` is otherwise never set). Continuation re-dispatch is
   bounded by `agent.max_continuations` (default 1, `0` = unlimited): on exhaustion the issue is moved to
   `blocked` for operator input instead of looping — so a stuck task surfaces after ≤2 runs, not ~1000.
@@ -219,6 +237,25 @@ default_profile` — the floor, threaded into the executor) via the atomic
   tmux subtree and its own bridge socket (`<data_root>/sockets/<key>.sock`) — a registry entry's
   `workspace_root`/`logs_root` are migration pins that opt OUT of this namespacing (pre-multi-project
   layouts), not something a fresh project needs to set.
+
+## Pipeline and factory invariants
+
+- The implementer never judges its own work. A ticket is judged on its branch brought up to date with
+  base; if base moved meanwhile, it is checked again before the merge.
+- A verdict counts only for the round it was made in. Any new work starts a round in which every
+  enabled reviewer looks again. Switching a reviewer off releases the tickets that wait for it.
+- Board tickets are merged by the operator's accept unless `pipeline.auto_accept`; a deploy happens
+  only with a `deploy_command`. The incident agent files Backlog tickets and never assigns them.
+- A judge's workspace is restored afterwards: reviewers and auditors cannot change what is merged.
+- The factory creates tickets and cancels them with the run; the pipeline moves passed ones to Done.
+  Agents still never set a terminal state.
+- `mayDispatch` gates dispatch of a run's tickets (paused, materializing, cancelled). A blocker counts
+  as done only once it is merged (`mergeFailures`).
+- Git: always `openGit()` in `git-worktree.ts`. Plain simple-git RESOLVES on a conflicted merge, which
+  used to report conflicts as merged and delete the worktree.
+- Delivery only creates or moves the run's own branch in the user's repo; it never touches the checkout
+  or pushes to a remote.
+- A Claude usage limit is not a failure: it sets `usage_limited_until` and dispatch waits.
 
 ## Docs & references
 

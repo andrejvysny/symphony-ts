@@ -216,6 +216,46 @@ describe('buildDashboardHost', () => {
 
   // ---- usage limits ----
 
+  it('updatePipeline keeps the settings with the project and applies them at once', async () => {
+    await boot([
+      { id: 'a', open: true },
+      { id: 'b', open: true },
+    ]);
+    const agent = async (id: string, name: string) =>
+      (await dash.project(id)!.pipeline()).agents.find((x) => x.id === name);
+
+    await dash.updatePipeline('a', {
+      check_command: 'pnpm test',
+      agents: {
+        security: { enabled: true, effort: 'max' },
+        house_style: { name: 'House style', instructions: 'No default exports.' },
+      },
+    });
+    expect(await agent('a', 'security')).toMatchObject({ enabled: true, effort: 'max' });
+    expect(await agent('a', 'house_style')).toMatchObject({ custom: true, enabled: true });
+    expect((await dash.project('a')!.pipeline()).settings.check_command).toBe('pnpm test');
+    expect(await agent('b', 'security')).toMatchObject({ enabled: false });
+    expect(await readFile(file, 'utf8')).toContain('house_style');
+
+    // null removes a value (JSON merge patch), and with it the reviewer.
+    await dash.updatePipeline('a', { check_command: null, agents: { house_style: null } });
+    expect(await agent('a', 'house_style')).toBeUndefined();
+    expect((await dash.project('a')!.pipeline()).settings.check_command).toBeNull();
+
+    const before = await readFile(file, 'utf8');
+    for (const bad of [
+      { max_rework_rounds: -1 },
+      { agents: { mine: { enabled: true } } },
+      { agents: { security: { effort: 'huge' } } },
+      { no_such_setting: 1 },
+    ])
+      await expect(dash.updatePipeline('a', bad)).rejects.toThrow();
+    expect(await readFile(file, 'utf8')).toBe(before);
+    await expect(dash.updatePipeline('nope', {})).rejects.toMatchObject({
+      code: 'project_not_open',
+    });
+  });
+
   it('caches usage limits per ACCOUNT and re-fetches after the TTL', async () => {
     const seen: Array<string | undefined> = [];
     const fetchUsageLimits = async (configDir: string | undefined): Promise<ClaudeUsageLimits> => {

@@ -7,7 +7,14 @@
  */
 
 import type { AgentEvent } from '@symphony/agent-backends';
-import type { IssuePlan, OrderRun, PlanTextAnchor } from '@symphony/shared';
+import type {
+  FactoryDetail,
+  FactoryRun,
+  IssuePlan,
+  OrderRun,
+  PipelineOverview,
+  PlanTextAnchor,
+} from '@symphony/shared';
 import {
   supportsActivity,
   supportsBoard,
@@ -21,7 +28,9 @@ import {
   type LabelInfo,
   type Tracker,
 } from '@symphony/tracker';
+import type { FactoryAction, FactoryResult, StartFactoryInput } from '../factory/controller.js';
 import type { DevServerStatus } from '../dev-server/manager.js';
+import type { PreviewResult } from '../pipeline/previews.js';
 import type { ProjectRuntime } from '../host/project-runtime.js';
 import type {
   OrchestratorSnapshot,
@@ -124,6 +133,16 @@ export interface ProjectSource {
     released?: boolean;
   }>;
   cancelOrder(runId: string): Promise<{ cancelled: boolean }>;
+  // ---- pipeline (checks and reviews) ----
+  pipeline(): Promise<PipelineOverview>;
+  /** Start the application from a ticket's workspace. */
+  startPreview(issueId: string): Promise<PreviewResult>;
+  stopPreview(issueId: string): Promise<{ stopped: boolean }>;
+  // ---- factory (specification → verified code) ----
+  listFactories(): Promise<FactoryRun[]>;
+  getFactory(runId: string): Promise<FactoryDetail | null>;
+  startFactory(input: StartFactoryInput): Promise<FactoryResult>;
+  factoryAction(runId: string, action: FactoryAction): Promise<FactoryResult>;
   // ---- dev server ----
   /**
    * Current state of this project's dev-server process. READ-ONLY here: start/stop live on
@@ -187,6 +206,7 @@ export function buildProjectSource(runtime: ProjectRuntime): ProjectSource {
         write: supportsIssueWriter(t) && supportsIssueCreation(t),
         order: cfg.order.enabled && cfg.agent.backend === 'claude-sdk' && supportsOrderStore(t),
         dev_server: !!runtime.devServer() && devServerConfigured(runtime),
+        factory: orchestrator.factory.unavailable() === null,
         plan: cfg.agent.backend === 'claude-sdk' && supportsPlanStore(t),
       };
     },
@@ -205,6 +225,7 @@ export function buildProjectSource(runtime: ProjectRuntime): ProjectSource {
         merge_failures: snap.merge_failures.length,
         plan_running: orchestrator.planRunCount(),
         order_running: orchestrator.orderRunCount(),
+        factory_running: orchestrator.stages.count(),
         dev_server_running: runtime.devServer()?.isRunning() ?? false,
         running_issues: snap.running.map((r) => ({
           issue_id: r.issue_id,
@@ -267,6 +288,9 @@ export function buildProjectSource(runtime: ProjectRuntime): ProjectSource {
         usage: issueUsage(issue, snap),
         worktree_path: worktreePathFor(runtime.config(), issue.identifier),
         plan: issue.plan ?? null,
+        held: issue.held?.reason ?? null,
+        pipeline: issue.pipeline ?? null,
+        preview_url: orchestrator.pipeline.previews.url(id),
       };
     },
 
@@ -340,6 +364,7 @@ export function buildProjectSource(runtime: ProjectRuntime): ProjectSource {
       // Don't delete a ticket with a live agent — the operator must terminate it first.
       if (orchestrator.snapshot().running.some((r) => r.issue_id === issueId))
         throw new Error('cannot delete a running issue; terminate the agent first');
+      await orchestrator.pipeline.drop(issueId);
       await t.deleteIssue(issueId);
       return { deleted: true };
     },
@@ -394,6 +419,19 @@ export function buildProjectSource(runtime: ProjectRuntime): ProjectSource {
     approveOrder: (runId, finalOrder, release) =>
       orchestrator.approveOrder(runId, finalOrder, release),
     cancelOrder: (runId) => orchestrator.cancelOrder(runId),
+
+    // ---- pipeline ----
+    pipeline: () => orchestrator.pipeline.overview(),
+    startPreview: (id) => orchestrator.pipeline.startPreview(id),
+    async stopPreview(id) {
+      return { stopped: await orchestrator.pipeline.previews.stop(id) };
+    },
+
+    // ---- factory ----
+    listFactories: () => orchestrator.factory.runsForDisplay(),
+    getFactory: (runId) => orchestrator.factory.detail(runId),
+    startFactory: (input) => orchestrator.factory.start(input),
+    factoryAction: (runId, action) => orchestrator.factory[action](runId),
 
     // ---- dev server ----
     devServerStatus(): DevServerStatus {

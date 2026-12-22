@@ -185,19 +185,43 @@ cat ~/.symphony/projects/default/issues/<IDENTIFIER>/comments.jsonl
 
 ## 7. Review the result (dashboard)
 
-Open a **Human Review** ticket on the board to get a review panel in the side rail:
+A ticket that needs you has a card outlined in blue; **needs you** in the bar above the board shows
+only those. Open it: **Progress** has the report of every check and reviewer, per attempt.
 
-- **Accept** — moves the ticket to the terminal Done state. The orchestrator then cleans up the
-  worktree/branch on its next reconcile.
-- **Discard** — moves it to Cancelled (also terminal → cleaned up).
-- **Rework** — posts the **Notes** textarea (if filled) as a comment and sends the ticket back to the
-  active **Rework** state. The agent re-runs and sees the note via `tracker_get_task`.
-- **Open in VS Code** — a link in the side rail (`vscode://file…`) that opens the issue's worktree
-  folder. Shown only when the worktree still exists on disk.
+- **Accept**: the branch is merged into the base branch (worktree mode) and the ticket is Done.
+- **Send back**: posts your notes as a comment and returns the ticket to the implementer.
+- **Discard**: moves it to Cancelled; nothing is merged.
+- **Start preview** (with `pipeline.preview`): runs this ticket's version of the application.
+- **Open in VS Code**: opens the ticket's worktree while it exists on disk.
 
-The **Backlog** lane (leftmost) holds tickets that aren't ready yet — the orchestrator never
-dispatches them. Drag a ticket to **Todo** when it's ready to be worked. The agent drawer (Agents
-tab → a running agent) can be **dragged wider** from its left edge (double-click the edge to reset).
+Agents never take work from the **Backlog**. **Assign to agent** moves a ticket to **Todo**, where one
+starts on it as soon as a slot is free. Keys: `N` new ticket, `/` search, `1` to `4` views, `P`
+diagram, `Esc` close.
+
+## The pipeline
+
+When an implementer moves its ticket to Human Review, Symphony checks it: mergeable and
+`check_command`, then every reviewer that is on, in parallel, then one verdict. Any rejection sends
+the ticket back with all findings. What passed is reviewed again after a change, because the code is
+no longer the same.
+
+| Message on the ticket                     | What happened                               | What to do                                                   |
+| ----------------------------------------- | ------------------------------------------- | ------------------------------------------------------------ |
+| `All checks passed, accept to merge`      | `auto_accept` is off                        | **Accept**                                                   |
+| `still rejected after … rework rounds`    | `max_rework_rounds` was reached             | Read the last report, comment on the ticket, then release it |
+| `spent $… of …`                           | `max_ticket_cost_usd` was reached           | Raise it, or split the ticket; then release it               |
+| `… could not run: …`                      | A reviewer or command could not run at all  | Fix the cause, or switch that reviewer off; then release it  |
+| `Checks and reviewers are off: …` (board) | The reason follows, such as another backend | Finished tickets wait for your own review instead            |
+
+- A switch takes effect at once, also for tickets in review. To pass over one reviewer once, open it
+  while it works and press **Skip this agent**.
+- Reviewers share `agent.max_concurrent_plans` slots with planners.
+- Tickets that were already in Human Review before the pipeline existed are left to you.
+- After a merge, one release at a time: check again, post-merge review, deploy, smoke test. A failure
+  stops there, runs `rollback_command` if a smoke test failed, and the incident agent files a Backlog
+  ticket with its diagnosis. It never assigns that ticket itself.
+- `check_command`, `preview`, `deploy_command` and the rest run on this machine with your rights. So
+  does code that an agent wrote, whenever a command runs it.
 
 ## Plan mode (read-only planning before implementation)
 
@@ -226,6 +250,45 @@ write a durable `events.jsonl` under `logs_root/<identifier>/plan/`. **Restart c
 question that's open when the orchestrator restarts loses its in-memory wait — the ticket stays at
 `needs input`; click **Cancel plan** then **Plan** again to restart, or use **pause** mode (which
 resumes from the agent's session).
+
+## Factory (a specification to verified code)
+
+Two ways to run it; both need the claude-sdk backend and a registered project.
+
+| Command                                                        | Use                                                        |
+| -------------------------------------------------------------- | ---------------------------------------------------------- |
+| `symphony factory run <spec.md> [--auto-approve]`              | One-shot: hosts this project, exits when done (0 = passed) |
+| `symphony factory start <spec.md>`                             | Hands the spec to a running `symphony --port 4500`         |
+| `symphony factory status\|approve\|pause\|resume\|cancel [id]` | Steers a run in that process (default: the newest)         |
+
+One run at a time per project. `factory run` also works on this project's other active tickets while
+it is up.
+
+**What you decide.** The plan lists tickets, acceptance criteria, the assumptions the planner made
+where the spec was silent, and anything it left out. Check the assumptions: a wrong one is cheapest
+to fix here. To change the plan, discard the run, edit the spec and start again.
+
+Its tickets go through [the pipeline](#the-pipeline) like any other.
+
+**When it stops for you.**
+
+| Status / message          | Meaning                                                   | What to do                                            |
+| ------------------------- | --------------------------------------------------------- | ----------------------------------------------------- |
+| `… is blocked: …`         | A ticket asked a question or kept being rejected          | Comment on the ticket, then release it from the board |
+| `… is not merged: …`      | An accepted ticket conflicts with the base branch         | Merge its (preserved) branch by hand                  |
+| `… waits for your accept` | `factory.auto_accept: false`                              | Accept it on the board                                |
+| `paused`                  | You paused it, or `max_total_cost_usd` was reached        | Raise the limit if needed, then **Resume**            |
+| `needs attention`         | The audit still found gaps after `max_audit_rounds`       | Read the audit; **Resume** allows more rounds         |
+| `failed`                  | An agent failed repeatedly (login, network, invalid plan) | Fix the cause shown, then **Resume**                  |
+
+**Where things are.** The run and a copy of the spec: `<data_root>/projects/<key>/factory/<run-id>/`.
+Agent logs: `<logs_root>/factory/<run-id>/`. The result: branch `<branch_prefix>factory-<id>` in your
+repository (worktree mode, local repo), or your current branch (`single_dir`).
+
+**Trust.** The spec steers agents that run commands on this machine with your permissions; use specs
+you trust. `agent.sandbox` passes Claude Code's own sandbox settings through.
+
+As root (containers), Claude Code refuses `bypassPermissions` unless `IS_SANDBOX=1` is set.
 
 ## Troubleshooting / known gotchas
 

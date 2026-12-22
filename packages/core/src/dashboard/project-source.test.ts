@@ -120,6 +120,7 @@ describe('buildProjectSource', () => {
       order: true, // claude-sdk default + MemoryTracker implements OrderStore
       dev_server: false, // the fixture injects no DevServerManager
       plan: true,
+      factory: true,
     });
     expect(alpha.devServerStatus()).toEqual({ configured: false, running: false });
   });
@@ -137,6 +138,7 @@ describe('buildProjectSource', () => {
       merge_failures: 0,
       plan_running: 0,
       order_running: 0,
+      factory_running: 0,
       dev_server_running: false,
       running_issues: [],
     });

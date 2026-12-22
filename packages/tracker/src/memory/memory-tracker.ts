@@ -3,6 +3,7 @@ import type {
   IssuePlan,
   IssueStateRef,
   NormalizedIssue,
+  FactoryRun,
   OrderRun,
 } from '@symphony/shared';
 import { COMPLEXITY_ORDER } from '@symphony/shared';
@@ -16,6 +17,7 @@ import type {
   IssueRemover,
   IssueWriter,
   LabelInfo,
+  FactoryStore,
   OrderStore,
   PlanStore,
   Tracker,
@@ -66,11 +68,14 @@ export class MemoryTracker
     IssueRemover,
     PlanStore,
     OrderStore,
+    FactoryStore,
     ComplexityWriter
 {
   readonly kind = 'memory';
   private readonly issues = new Map<string, NormalizedIssue>();
   private readonly orders = new Map<string, OrderRun>();
+  private readonly factories = new Map<string, FactoryRun>();
+  private readonly factorySpecs = new Map<string, string>();
   private readonly activeStates: Set<string>;
   private readonly states: WorkflowStateInfo[];
   readonly comments: Array<{ issueId: string; body: string }> = [];
@@ -160,6 +165,8 @@ export class MemoryTracker
       if (patch.resume === null) delete issue.resume;
       else issue.resume = patch.resume;
     }
+    if (patch.factory !== undefined) issue.factory = patch.factory;
+    if (patch.pipeline !== undefined) issue.pipeline = patch.pipeline;
     if (patch.rank !== undefined) {
       if (patch.rank === null) delete issue.rank;
       else issue.rank = patch.rank;
@@ -217,6 +224,33 @@ export class MemoryTracker
     );
   }
 
+  // ---- FactoryStore ----
+  async updateFactory(
+    runId: string,
+    fn: (prev: FactoryRun | undefined) => FactoryRun,
+  ): Promise<FactoryRun> {
+    const next = fn(this.factories.get(runId));
+    this.factories.set(runId, next);
+    return next;
+  }
+
+  async getFactory(runId: string): Promise<FactoryRun | null> {
+    return this.factories.get(runId) ?? null;
+  }
+
+  async listFactories(): Promise<FactoryRun[]> {
+    return [...this.factories.values()].reverse();
+  }
+
+  async writeFactorySpec(runId: string, spec: string): Promise<string> {
+    this.factorySpecs.set(runId, spec);
+    return '';
+  }
+
+  async readFactorySpec(runId: string): Promise<string | null> {
+    return this.factorySpecs.get(runId) ?? null;
+  }
+
   // ---- IssueRemover ----
   async detachFromIssue(issueId: string, url: string): Promise<void> {
     const idx = this.attachments.findIndex((a) => a.issueId === issueId && a.url === url);
@@ -247,13 +281,14 @@ export class MemoryTracker
       state: input.stateName ?? input.stateId ?? 'Todo',
       branchName: null,
       url: null,
-      labels: [],
+      labels: input.labels?.map((l) => l.toLowerCase()) ?? [],
       blockedBy: [],
       createdAt: new Date(0).toISOString(),
       updatedAt: new Date(0).toISOString(),
       ...(input.model !== undefined ? { model: input.model } : {}),
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
       ...(input.complexity !== undefined ? { complexity: input.complexity } : {}),
+      ...(input.factory !== undefined ? { factory: input.factory } : {}),
     };
     this.issues.set(issue.id, issue);
     return { ...issue };
