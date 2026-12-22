@@ -125,6 +125,10 @@ function setup(script: Script, over: Record<string, unknown> = {}) {
     for (let i = 0; i < max; i++) {
       await orchestrator.runOnce();
       await new Promise((r) => setTimeout(r, 2));
+      // The verification command is a real process, while the clock below is not: let it finish.
+      const patience = Date.now() + 10_000;
+      while (orchestrator.factory.stageCount() > 0 && Date.now() < patience)
+        await new Promise((r) => setTimeout(r, 2));
       await orchestrator.settle();
       if (await done()) return;
       clock += 60_000;
