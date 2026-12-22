@@ -56,6 +56,20 @@ describe('shell + system routes', () => {
     await app.close();
   });
 
+  it('closes at once while a dashboard tab is open', async () => {
+    const app = createDashboardServer(fakeHost());
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const { port } = app.server.address() as AddressInfo;
+    const tab = await fetch(`http://127.0.0.1:${port}/api/v1/events`);
+    await tab.body!.getReader().read();
+    const closed = await Promise.race([
+      app.close().then(() => true),
+      new Promise((r) => setTimeout(() => r(false), 1_000)),
+    ]);
+    app.server.closeAllConnections();
+    expect(closed).toBe(true);
+  });
+
   it('serves the host-wide activity badge', async () => {
     const app = createDashboardServer(twoProjects());
     const res = await app.inject({ method: 'GET', url: '/api/v1/activity' });

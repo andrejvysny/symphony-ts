@@ -32,7 +32,12 @@ const HAS_CLIENT = existsSync(`${CLIENT_DIR}/index.html`);
  * The multi-project dashboard API (v2). Routes are registered most-specific first.
  */
 export function createDashboardServer(host: DashboardHost): FastifyInstance {
-  const app = Fastify({ logger: false, bodyLimit: MAX_JSON_BYTES });
+  const app = Fastify({
+    logger: false,
+    bodyLimit: MAX_JSON_BYTES,
+    // An open dashboard tab holds an event stream that never ends, so waiting for it would hang close.
+    forceCloseConnections: true,
+  });
   void app.register(multipart, { limits: { fileSize: MAX_FILE_BYTES, files: 10 } });
 
   // ---- UI ----
